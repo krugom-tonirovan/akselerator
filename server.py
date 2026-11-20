@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import itertools
+from array import array
 import json
 import math
 import os
@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from gis_assessment import assess_belts, combine_assessments, data_status as gis_data_status
+from wind_model import SPECIES, SPECIES_NOTE, profile_ratio, belt_wind_ratio, field_ratio
 
 
 ROOT = Path(__file__).resolve().parent
@@ -43,6 +44,7 @@ def load_model() -> dict[str, Any]:
 def rf_predict(features: list[float]) -> float:
     """Run the exported sklearn forest using only the Python standard library."""
     model = load_model()
+    features = array("f", features)  # sklearn trees evaluate float32 input.
     total = 0.0
     for tree in model["trees"]:
         node = 0
@@ -54,6 +56,8 @@ def rf_predict(features: list[float]) -> float:
 
 
 def number(value: Any, label: str, low: float, high: float) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"Поле «{label}» должно быть числом, а не логическим значением.")
     try:
         result = float(value)
     except (TypeError, ValueError):
@@ -94,7 +98,7 @@ def weather_features(weather: dict[str, Any], wind_ratio: float = 1.0) -> list[f
 
 
 def local_polygon(ring: list[list[float]]) -> tuple[list[tuple[float, float]], float, float]:
-    if not isinstance(ring, list) or len(ring) < 4 or len(ring) > 500:
+    if not isinstance(ring, list) or len(ring) < 3 or len(ring) > 500:
         raise ValueError("Нарисуйте участок из 3–499 вершин.")
     coords: list[tuple[float, float]] = []
     for pair in ring:
@@ -105,6 +109,8 @@ def local_polygon(ring: list[list[float]]) -> tuple[list[tuple[float, float]], f
         coords.append((lon, lat))
     if coords[0] != coords[-1]:
         coords.append(coords[0])
+    if len(set(coords[:-1])) < 3 or any(a == b for a, b in zip(coords, coords[1:])):
+        raise ValueError("Контур должен содержать не менее трёх различных вершин без повторов подряд.")
     lon0 = sum(p[0] for p in coords[:-1]) / (len(coords) - 1)
     lat0 = sum(p[1] for p in coords[:-1]) / (len(coords) - 1)
     x_scale = math.cos(math.radians(lat0)) * math.pi / 180 * EARTH_RADIUS_M
@@ -186,12 +192,10 @@ def grid_points(
             if point_in_polygon((x, y), polygon):
                 points.append((x, y, x * ux + y * uy, x * vx + y * vy))
     if len(points) < 8:
-        # Skinny parcels can miss the regular grid. Sample their vertices and centroid instead.
-        unique = polygon[:-1]
-        cx = sum(p[0] for p in unique) / len(unique)
-        cy = sum(p[1] for p in unique) / len(unique)
-        raw = unique + [(cx, cy)]
-        points = [(x, y, x * ux + y * uy, x * vx + y * vy) for x, y in raw]
+        # Refine equal-area cells; vertex averages may lie outside concave fields.
+        if count < 272:
+            return grid_points(polygon, ux, uy, vx, vy, count * 2)
+        raise ValueError("Участок слишком узкий для расчётной сетки. Уточните контур.")
     return points
 
 
@@ -236,6 +240,8 @@ def line_is_outside_polygon(
     length = math.hypot(end[0] - start[0], end[1] - start[1])
     steps = max(2, math.ceil(length / spacing_m))
     edges = list(zip(polygon, polygon[1:]))
+    if any(segments_intersect(start, end, a, b) for a, b in edges):
+        return False
     for index in range(steps + 1):
         fraction = index / steps
         point = (start[0] + fraction * (end[0] - start[0]), start[1] + fraction * (end[1] - start[1]))
@@ -246,18 +252,46 @@ def line_is_outside_polygon(
     return True
 
 
+def trim_external_segment(start, end, polygon, min_length_m=35.0):
+    """Keep a usable edge when only its offset endpoints hit a concave corner."""
+    length = math.dist(start, end)
+    if length < min_length_m:
+        return None
+    tx, ty = (end[0]-start[0])/length, (end[1]-start[1])/length
+    for trim in (0.0, 5.0, 10.0, 20.0, 35.0, 50.0):
+        if length-2*trim < min_length_m:
+            break
+        a = (start[0]+tx*trim, start[1]+ty*trim)
+        b = (end[0]-tx*trim, end[1]-ty*trim)
+        if line_is_outside_polygon(a, b, polygon, min_clearance_m=5.0):
+            return a, b
+    return None
+
+
 def simulate(payload: dict[str, Any]) -> dict[str, Any]:
     model = load_model()
     reference_scenario = model.get("reference_scenario")
     supplied_weather = payload.get("weather")
-    automatic_weather = not isinstance(supplied_weather, dict)
+    automatic_weather = supplied_weather is None
+    if supplied_weather is not None and not isinstance(supplied_weather, dict):
+        raise ValueError("Погодный сценарий должен быть объектом.")
     if automatic_weather and reference_scenario is None:
         raise ValueError("В модели нет автоматического погодного сценария. Переобучите модель из папки проекта.")
     weather = supplied_weather if not automatic_weather else reference_scenario
-    design = payload.get("design") or {}
+    wind_override = payload.get("wind_override")
+    if wind_override is not None:
+        if not isinstance(wind_override, dict) or not automatic_weather:
+            raise ValueError("Изменение скорости задаётся объектом wind_override поверх архивного сценария.")
+        weather = dict(weather)
+        weather["wind_speed"] = number(wind_override.get("wind_speed"), "Скорость ветра", 0.5, 60)
+        weather["wind_gust"] = number(wind_override.get("wind_gust", max(weather["wind_speed"], weather["wind_gust"])), "Порывы", 0.5, 75)
+        if weather["wind_gust"] < weather["wind_speed"]:
+            raise ValueError("Порывы должны быть не меньше средней скорости ветра.")
+    design = payload.get("design", {})
     if not isinstance(weather, dict) or not isinstance(design, dict):
         raise ValueError("Не удалось загрузить погодный сценарий или параметры лесополосы.")
 
+    custom_mode = "custom_belts" in design
     raw_count = str(design.get("strips", "auto")).strip().lower()
     requested_count: int | None = None
     if raw_count not in {"", "auto", "авто"}:
@@ -268,8 +302,11 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
         if not math.isfinite(count_value) or count_value < 1 or not count_value.is_integer():
             raise ValueError("\u0427\u0438\u0441\u043b\u043e \u043b\u0435\u0441\u043e\u043f\u043e\u043b\u043e\u0441 \u0434\u043e\u043b\u0436\u043d\u043e \u0431\u044b\u0442\u044c \u043f\u043e\u043b\u043e\u0436\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u043c \u0446\u0435\u043b\u044b\u043c \u0447\u0438\u0441\u043b\u043e.")
         requested_count = int(count_value)
-    height = number(design.get("height", 15), "Высота деревьев", 4, 35)
-    porosity = number(design.get("porosity", 0.35), "Ажурность", 0.1, 0.8)
+    species = next((item for item in SPECIES if item["id"] == design.get("species", "custom")), None)
+    if species is None:
+        raise ValueError("Неизвестная порода дерева.")
+    height = number(design.get("height", species["height"]), "Высота деревьев", 4, 35)
+    porosity = number(design.get("porosity", species["porosity"]), "Проницаемость", 0.1, 0.8)
     setback_m = 10.0
     try:
         ring = payload["polygon"]
@@ -301,7 +338,7 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
             count = int(entry.get("count", 0))
             if count <= 0:
                 continue
-            scenario_weather = dict(reference_scenario)
+            scenario_weather = dict(weather)
             scenario_weather["wind_from"] = float(entry["wind_from"])
             wind_scenarios.append({
                 "weather": scenario_weather,
@@ -330,64 +367,98 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
     )
     ring_is_ccw = signed_area > 0
     candidates: list[dict[str, Any]] = []
+    geometry_rejections: dict[int, str] = {}
     candidate_lookup: dict[tuple[tuple[int, int], tuple[int, int]], int] = {}
-    min_edge_length_m = max(35.0, height * 2.0)
-    for scenario in wind_scenarios:
-        direction = scenario["wind_from"]
-        wind_to = math.radians((direction + 180) % 360)
-        downwind = (math.sin(wind_to), math.cos(wind_to))
-        source = (-downwind[0], -downwind[1])
-        proposals: list[tuple[float, dict[str, Any]]] = []
-        for edge_index, (start, end) in enumerate(zip(planning_polygon, planning_polygon[1:])):
-            dx, dy = end[0] - start[0], end[1] - start[1]
-            length = math.hypot(dx, dy)
-            if length < min_edge_length_m:
-                continue
-            tangent = (dx / length, dy / length)
-            outward = (dy / length, -dx / length) if ring_is_ccw else (-dy / length, dx / length)
-            alignment = outward[0] * source[0] + outward[1] * source[1]
-            if alignment < 0.25:
-                continue
-            trim = min(setback_m * 0.5, length * 0.12)
-            a = (
-                start[0] + tangent[0] * trim + outward[0] * setback_m,
-                start[1] + tangent[1] * trim + outward[1] * setback_m,
-            )
-            b = (
-                end[0] - tangent[0] * trim + outward[0] * setback_m,
-                end[1] - tangent[1] * trim + outward[1] * setback_m,
-            )
-            if not line_is_outside_polygon(a, b, polygon, min_clearance_m=5.0):
-                continue
-            length_out = math.hypot(b[0] - a[0], b[1] - a[1])
-            if length_out < min_edge_length_m * 0.65:
-                continue
-            belt = {
-                "a": a,
-                "b": b,
-                "length_m": length_out,
-                "offset_m": setback_m,
-                "axis_name": "field_edge",
-                "axis_vector": tangent,
-                "axis_azimuth_deg": math.degrees(math.atan2(tangent[0], tangent[1])) % 180,
-                "wind_alignment": alignment,
-                "edge_index": edge_index,
-                "source_sectors": [{"wind_from": direction, "sector_name": scenario["sector_name"], "event_count": scenario["event_count"]}],
-            }
-            proposals.append((alignment * math.sqrt(length_out), belt))
-        # Limit each weather sector to its strongest real boundary segments. This
-        # avoids combinations of tiny lasso edges while retaining irregular sides.
-        proposals.sort(key=lambda item: (item[0], item[1]["length_m"]), reverse=True)
-        for _, belt in proposals[:4]:
-            endpoints = sorted(((round(belt["a"][0] / 5), round(belt["a"][1] / 5)), (round(belt["b"][0] / 5), round(belt["b"][1] / 5))))
-            key = (endpoints[0], endpoints[1])
-            if key in candidate_lookup:
-                candidates[candidate_lookup[key]]["source_sectors"].extend(belt["source_sectors"])
-            else:
-                candidate_lookup[key] = len(candidates)
-                candidates.append(belt)
+    min_edge_length_m = 35.0  # Stable candidate ids when comparing tree scenarios.
+    if not custom_mode:
+        for scenario in wind_scenarios:
+            direction = scenario["wind_from"]
+            wind_to = math.radians((direction + 180) % 360)
+            downwind = (math.sin(wind_to), math.cos(wind_to))
+            source = (-downwind[0], -downwind[1])
+            proposals: list[tuple[float, dict[str, Any]]] = []
+            for edge_index, (start, end) in enumerate(zip(planning_polygon, planning_polygon[1:])):
+                dx, dy = end[0] - start[0], end[1] - start[1]
+                length = math.hypot(dx, dy)
+                if length < min_edge_length_m:
+                    continue
+                tangent = (dx / length, dy / length)
+                outward = (dy / length, -dx / length) if ring_is_ccw else (-dy / length, dx / length)
+                alignment = outward[0] * source[0] + outward[1] * source[1]
+                if alignment < 0.25:
+                    continue
+                trim = min(setback_m * 0.5, length * 0.12)
+                a = (
+                    start[0] + tangent[0] * trim + outward[0] * setback_m,
+                    start[1] + tangent[1] * trim + outward[1] * setback_m,
+                )
+                b = (
+                    end[0] - tangent[0] * trim + outward[0] * setback_m,
+                    end[1] - tangent[1] * trim + outward[1] * setback_m,
+                )
+                safe_segment = trim_external_segment(a, b, polygon, min_edge_length_m)
+                if safe_segment is None:
+                    geometry_rejections[edge_index] = "Внешний отступ пересекает поле или подходит к другой его стороне ближе 5 м."
+                    continue
+                a, b = safe_segment
+                length_out = math.hypot(b[0] - a[0], b[1] - a[1])
+                if length_out < min_edge_length_m * 0.65:
+                    continue
+                belt = {
+                    "a": a,
+                    "b": b,
+                    "length_m": length_out,
+                    "offset_m": setback_m,
+                    "axis_name": "field_edge",
+                    "axis_vector": tangent,
+                    "axis_azimuth_deg": math.degrees(math.atan2(tangent[0], tangent[1])) % 180,
+                    "wind_alignment": alignment,
+                    "edge_index": edge_index,
+                    "source_sectors": [{"wind_from": direction, "sector_name": scenario["sector_name"], "event_count": scenario["event_count"]}],
+                }
+                proposals.append((alignment * math.sqrt(length_out), belt))
+            # Limit each weather sector to eight strong real boundary segments. This
+            # avoids combinations of tiny lasso edges while retaining irregular sides.
+            proposals.sort(key=lambda item: (item[0], item[1]["length_m"]), reverse=True)
+            for _, belt in proposals[:8]:
+                endpoints = sorted(((round(belt["a"][0] / 5), round(belt["a"][1] / 5)), (round(belt["b"][0] / 5), round(belt["b"][1] / 5))))
+                key = (endpoints[0], endpoints[1])
+                if key in candidate_lookup:
+                    candidates[candidate_lookup[key]]["source_sectors"].extend(belt["source_sectors"])
+                else:
+                    candidate_lookup[key] = len(candidates)
+                    candidates.append(belt)
 
-    if not candidates:
+    else:
+        raw_lines = design["custom_belts"]
+        if not isinstance(raw_lines, list) or len(raw_lines) > 32:
+            raise ValueError("Можно нарисовать не более 32 лесополос.")
+        lon_scale = math.cos(math.radians(lat0)) * math.pi / 180 * EARTH_RADIUS_M
+        lat_scale = math.pi / 180 * EARTH_RADIUS_M
+        for index, line in enumerate(raw_lines):
+            if not isinstance(line, list) or len(line) != 2:
+                raise ValueError("Каждая нарисованная полоса должна содержать две точки.")
+            ends = []
+            for point in line:
+                if not isinstance(point, (list, tuple)) or len(point) != 2:
+                    raise ValueError("Точка полосы должна содержать долготу и широту.")
+                lon = number(point[0], "Долгота полосы", -180, 180)
+                lat = number(point[1], "Широта полосы", -85, 85)
+                x, y = (lon-lon0)*lon_scale, (lat-lat0)*lat_scale
+                if not (min(v[0] for v in polygon)-5000 <= x <= max(v[0] for v in polygon)+5000 and min(v[1] for v in polygon)-5000 <= y <= max(v[1] for v in polygon)+5000):
+                    raise ValueError("Нарисованные полосы должны быть не дальше 5 км от поля.")
+                ends.append((x,y))
+            a, b = ends
+            length = math.dist(a,b)
+            if not 5 <= length <= 20000:
+                raise ValueError("Длина нарисованной полосы должна быть от 5 м до 20 км.")
+            tangent = ((b[0]-a[0])/length, (b[1]-a[1])/length)
+            candidates.append({"a":a,"b":b,"length_m":length,"offset_m":0,
+                "axis_name":"drawn","axis_vector":tangent,
+                "axis_azimuth_deg":math.degrees(math.atan2(tangent[0],tangent[1]))%180,
+                "wind_alignment":0,"edge_index":index,
+                "source_sectors":[{"wind_from":w["wind_from"],"sector_name":w["sector_name"],"event_count":w["event_count"]} for w in wind_scenarios]})
+    if not candidates and not custom_mode:
         raise ValueError("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u043e\u0441\u0442\u0440\u043e\u0438\u0442\u044c \u043b\u0435\u0441\u043e\u043f\u043e\u043b\u043e\u0441\u0443 \u043f\u043e \u0440\u0435\u0430\u043b\u044c\u043d\u043e\u0439 \u0433\u0440\u0430\u043d\u0438\u0446\u0435 \u0443\u0447\u0430\u0441\u0442\u043a\u0430 \u0434\u043b\u044f \u044d\u0442\u0438\u0445 \u043d\u0430\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0439 \u0432\u0435\u0442\u0440\u0430. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u043a\u043e\u043d\u0442\u0443\u0440 \u0438 \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0441\u043d\u043e\u0432\u0430.")
     candidate_lines = [
         [geographic_xy(*belt["a"], lon0, lat0), geographic_xy(*belt["b"], lon0, lat0)]
@@ -406,23 +477,43 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
             "warnings": ["ГИС-слои не удалось прочитать; размещение сравнивается только по погодной модели."],
         } for _ in candidates]
 
-    # Avoid mapped buildings/water and corridors that are mostly cultivated land.
+    # Cropland is a cover class, not a planting prohibition or ownership boundary.
+    # Only mapped buildings and permanent water exclude a candidate here.
     usable_indices = [
         index for index, assessment in enumerate(candidate_gis)
-        if not (
-            assessment.get("landcover_samples") and (
-                assessment.get("blocked")
-                or (assessment.get("cropland_pct") is not None and assessment["cropland_pct"] >= 50.0)
-            )
+        if custom_mode or not (
+            assessment.get("landcover_samples") and assessment.get("blocked")
         )
     ]
-    if not usable_indices:
-        raise ValueError("\u041d\u0430 \u043a\u0430\u0440\u0442\u0435 \u0432\u0441\u0435 \u0432\u043d\u0435\u0448\u043d\u0438\u0435 \u043a\u043e\u0440\u0438\u0434\u043e\u0440\u044b \u043f\u043e\u043f\u0430\u0434\u0430\u044e\u0442 \u043d\u0430 \u0437\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0443, \u0432\u043e\u0434\u0443 \u0438\u043b\u0438 \u0437\u0435\u043c\u043b\u044e \u0441 \u043f\u0440\u0438\u0437\u043d\u0430\u043a\u0430\u043c\u0438 \u043f\u0430\u0448\u043d\u0438. \u0411\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u044b\u0439 \u0432\u0430\u0440\u0438\u0430\u043d\u0442 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d; \u043f\u0440\u0430\u0432\u0430 \u043d\u0430 \u0437\u0435\u043c\u043b\u044e \u043a\u0430\u0440\u0442\u0430 \u043d\u0435 \u043e\u043f\u0440\u0435\u0434\u0435\u043b\u044f\u0435\u0442.")
+    excluded_sides = [{
+        "side": belt["edge_index"] + 1,
+        "line": candidate_lines[index],
+        "reason": "Карта показывает застройку или воду.",
+    } for index, belt in enumerate(candidates) if index not in usable_indices]
+    represented_edges = {belt["edge_index"] for belt in candidates}
+    mode_scenario = max(wind_scenarios, key=lambda item: item["weight"])
+    for edge_index, (a, b) in enumerate(zip(planning_polygon, planning_polygon[1:])):
+        if custom_mode or edge_index in represented_edges:
+            continue
+        dx, dy = b[0]-a[0], b[1]-a[1]
+        length = math.hypot(dx, dy)
+        normal = (dy/length, -dx/length) if ring_is_ccw else (-dy/length, dx/length)
+        alignments = [normal[0]*math.sin(math.radians(s["wind_from"])) + normal[1]*math.cos(math.radians(s["wind_from"])) for s in wind_scenarios]
+        reason = geometry_rejections.get(edge_index)
+        if length < min_edge_length_m:
+            reason = "Сторона короче минимальных 35 м."
+        elif max(alignments) < 0.25:
+            reason = "Подветренная сторона или почти параллельна рассматриваемым ветрам."
+        elif not reason:
+            reason = "Не вошла в восемь наиболее подходящих сторон для каждого направления."
+        excluded_sides.append({"side": edge_index+1, "line": [geographic_xy(*a,lon0,lat0), geographic_xy(*b,lon0,lat0)], "reason": reason})
+    if not usable_indices and not custom_mode:
+        raise ValueError("Все предложенные линии пересекают отмеченную на карте застройку или воду. Проверьте контур и причины ограничений; подходящий внешний вариант не найден.")
     candidates = [candidates[index] for index in usable_indices]
     candidate_gis = [candidate_gis[index] for index in usable_indices]
     candidate_lines = [candidate_lines[index] for index in usable_indices]
 
-    points = grid_points(polygon, 1.0, 0.0, 0.0, 1.0, 17)
+    points = grid_points(polygon, 1.0, 0.0, 0.0, 1.0, 33)
     # For every historical direction and candidate outer boundary line, precompute
     # shelter at each grid point for cumulative plans and manual selections.
     impacts: dict[tuple[int, int], dict[str, list[float]]] = {}
@@ -431,25 +522,12 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
         scenario_weather = scenario["weather"]
         baseline = rf_predict(weather_features(scenario_weather))
         baseline_by_scenario.append(baseline)
-        wind_to = math.radians((scenario["wind_from"] + 180) % 360)
-        ux, uy = math.sin(wind_to), math.cos(wind_to)
-        ray_x, ray_y = -ux, -uy
         for candidate_index, belt in enumerate(candidates):
-            ax, ay = belt["a"]
-            bx, by = belt["b"]
-            edge_x, edge_y = bx - ax, by - ay
             ratios: list[float] = []
             risks: list[float] = []
-            denominator = ray_x * edge_y - ray_y * edge_x
             for x, y, _, _ in points:
-                distance = None
-                fraction = None
-                if abs(denominator) > 1e-9:
-                    qx, qy = ax - x, ay - y
-                    distance = (qx * edge_y - qy * edge_x) / denominator
-                    fraction = (qx * ray_y - qy * ray_x) / denominator
-                if distance is not None and 0 < distance <= height * 20 and fraction is not None and -1e-6 <= fraction <= 1 + 1e-6:
-                    ratio = porosity + (1 - porosity) * (1 - math.exp(-0.15 * distance / height))
+                ratio = belt_wind_ratio(x, y, belt, scenario["wind_from"], height, porosity)
+                if ratio < 1.0:
                     risk = rf_predict(weather_features(scenario_weather, ratio))
                 else:
                     ratio, risk = 1.0, baseline
@@ -463,11 +541,14 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
         weighted_risk = 0.0
         weighted_ratio = 0.0
         protected_share = 0.0
+        sheltered_share_10pct = 0.0
+        direction_metrics = []
         for scenario_index, scenario in enumerate(wind_scenarios):
             impact_rows = [impacts[(candidate_index, scenario_index)] for candidate_index in chosen]
             scenario_risk = 0.0
             scenario_ratio = 0.0
             protected_points = 0
+            sheltered_points_10pct = 0
             for point_index in range(len(points)):
                 best_ratio = 1.0
                 best_risk = baseline_by_scenario[scenario_index]
@@ -480,9 +561,18 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
                 scenario_ratio += best_ratio
                 if best_ratio < 1.0:
                     protected_points += 1
+                if best_ratio <= 0.9:
+                    sheltered_points_10pct += 1
             weighted_risk += scenario["weight"] * scenario_risk / len(points)
             weighted_ratio += scenario["weight"] * scenario_ratio / len(points)
             protected_share += scenario["weight"] * protected_points / len(points)
+            sheltered_share_10pct += scenario["weight"] * sheltered_points_10pct / len(points)
+            direction_metrics.append({
+                "baseline_risk": baseline_by_scenario[scenario_index],
+                "risk": scenario_risk / len(points),
+                "protected_share": protected_points / len(points),
+                "sheltered_share_10pct": sheltered_points_10pct / len(points),
+            })
         crop_values = [
             float(candidate_gis[index]["cropland_pct"])
             for index in chosen
@@ -491,28 +581,32 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "positions": list(chosen),
             "risk": weighted_risk,
+            "direction_metrics": direction_metrics,
             "wind_ratio": weighted_ratio,
             "protected_share": protected_share,
+            "sheltered_share_10pct": sheltered_share_10pct,
             "length_m": sum(candidates[index]["length_m"] for index in chosen),
             "gis_unassessed": sum(not bool(candidate_gis[index].get("landcover_samples")) for index in chosen),
             "gis_conflicts": sum(bool(candidate_gis[index].get("blocked")) for index in chosen),
             "cropland_pct": sum(crop_values) / len(crop_values) if crop_values else None,
         }
 
-    # Grow the plan until it reaches the 15% coverage target or no line adds protection.
-    # Below the target, retain even small positive gains so several belts can combine.
+    # Rank shelter directly, not a weather classifier that can be saturated or
+    # non-monotonic in wind speed. This is a design heuristic, not an agronomic norm.
+    min_wind_gain = 0.002  # 0.2 percentage points of weighted mean wind reduction.
     best_by_count: dict[int, dict[str, Any]] = {}
     chosen: list[int] = []
     current = evaluate_belts(chosen)
-    for _ in range(len(candidates)):
+    for _ in range(0 if custom_mode else len(candidates)):
         ranked: list[tuple[tuple[Any, ...], int, dict[str, Any]]] = []
         for candidate_index in range(len(candidates)):
             if candidate_index in chosen:
                 continue
             trial = evaluate_belts(chosen + [candidate_index])
+            if current["wind_ratio"] - trial["wind_ratio"] < min_wind_gain:
+                continue
             key = (
-                trial["gis_unassessed"], trial["gis_conflicts"], trial["risk"],
-                trial["cropland_pct"] if trial["cropland_pct"] is not None else 100.0,
+                trial["wind_ratio"], trial["gis_unassessed"],
                 trial["length_m"], trial["positions"],
             )
             ranked.append((key, candidate_index, trial))
@@ -520,22 +614,15 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
             break
         ranked.sort(key=lambda item: item[0])
         _, next_index, next_choice = ranked[0]
-        risk_gain = current["risk"] - next_choice["risk"]
-        coverage_gain = next_choice["protected_share"] - current["protected_share"]
-        if risk_gain <= 1e-9 and coverage_gain <= 1e-9:
-            break
-        if chosen and current["protected_share"] >= 0.15:
-            if risk_gain < max(0.005, baseline_risk * 0.005) and coverage_gain < 0.02:
-                break
         chosen.append(next_index)
         current = next_choice
         best_by_count[len(chosen)] = current
 
     recommended_belt_ids = list(chosen)
-    selected_belts_provided = "selected_belts" in design
+    selected_belts_provided = "selected_belts" in design or custom_mode
     selected_belt_ids = recommended_belt_ids
     if selected_belts_provided:
-        raw_selected = design.get("selected_belts")
+        raw_selected = design.get("selected_belts", list(range(len(candidates))))
         if not isinstance(raw_selected, list):
             raise ValueError("selected_belts must be a list of belt ids.")
         if any(not isinstance(value, int) or isinstance(value, bool) for value in raw_selected):
@@ -562,27 +649,27 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
             selected_belt_ids = list(selected_choice["positions"])
             option_choices = best_by_count
 
-    selection_mode = "manual" if selected_belts_provided or requested_count is not None else "auto"
+    selection_mode = "drawn" if custom_mode else "manual" if selected_belts_provided or requested_count is not None else "auto"
     if selected_belts_provided and selected_count == 0:
-        selection_reason = f"\u0412\u044b \u0432\u044b\u043a\u043b\u044e\u0447\u0438\u043b\u0438 \u0432\u0441\u0435 \u043b\u0435\u0441\u043e\u043f\u043e\u043b\u043e\u0441\u044b. \u0418\u043d\u0434\u0435\u043a\u0441 \u0431\u0435\u0437 \u043f\u043e\u0441\u0430\u0434\u043e\u043a: {round(selected_choice['risk'] * 100)}/100."
+        selection_reason = "Все полосы отключены. Скорость ветра на поле остаётся исходной."
     elif selected_belts_provided:
-        selection_reason = f"\u0412\u043a\u043b\u044e\u0447\u0435\u043d\u043e \u043b\u0438\u043d\u0438\u0439 \u043f\u043e\u0441\u0430\u0434\u043a\u0438: {selected_count}. \u0420\u0430\u0441\u0447\u0451\u0442\u043d\u044b\u0439 \u0438\u043d\u0434\u0435\u043a\u0441: {round(selected_choice['risk'] * 100)}/100; \u0434\u043e\u043b\u044f \u0437\u0430\u0449\u0438\u0442\u044b: {round(selected_choice['protected_share'] * 100)}%."
+        selection_reason = (
+            f"Вручную включено линий: {selected_count}. "
+            f"Среднее ослабление по полю и розе ветров: {(1-selected_choice['wind_ratio'])*100:.1f}%. "
+            "Скорость и площадь ослабления для выбранного направления показаны выше."
+        )
     elif selected_count == 0:
         selection_reason = (
-            "\u0410\u0432\u0442\u043e\u043f\u043e\u0434\u0431\u043e\u0440 \u043d\u0435 \u043d\u0430\u0448\u0451\u043b \u043b\u0438\u043d\u0438\u0439 \u0441 \u0438\u0437\u043c\u0435\u0440\u0438\u043c\u043e\u0439 \u0437\u043e\u043d\u043e\u0439 \u0437\u0430\u0449\u0438\u0442\u044b; "
-            "\u043f\u043e\u043a\u0430\u0437\u0430\u043d \u0438\u0441\u0445\u043e\u0434\u043d\u044b\u0439 \u0441\u0446\u0435\u043d\u0430\u0440\u0438\u0439. \u041b\u0438\u043d\u0438\u0438 \u043d\u0438\u0436\u0435 \u043c\u043e\u0436\u043d\u043e \u0432\u044b\u0431\u0440\u0430\u0442\u044c \u0432\u0440\u0443\u0447\u043d\u0443\u044e."
-        )
-    elif selected_choice["protected_share"] < 0.15:
-        selection_reason = (
-            "\u0410\u0432\u0442\u043e\u043f\u043e\u0434\u0431\u043e\u0440 \u043e\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u043b\u0441\u044f: \u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0430\u044f \u043b\u0438\u043d\u0438\u044f \u0434\u0430\u0432\u0430\u043b\u0430 \u043c\u0435\u043d\u044c\u0448\u0435 0.5 \u0431\u0430\u043b\u043b\u0430 \u0441\u043d\u0438\u0436\u0435\u043d\u0438\u044f \u0438\u043d\u0434\u0435\u043a\u0441\u0430 "
-            "\u0438 \u043c\u0435\u043d\u044c\u0448\u0435 2 \u043f.\u043f. \u0434\u043e\u043f\u043e\u043b\u043d\u0438\u0442\u0435\u043b\u044c\u043d\u043e\u0433\u043e \u043f\u043e\u043a\u0440\u044b\u0442\u0438\u044f. "
-            "\u041d\u0435\u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0435 \u043b\u0438\u043d\u0438\u0438 \u043c\u043e\u0436\u043d\u043e \u0432\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u043d\u0438\u0436\u0435 \u0438 \u0441\u0440\u0430\u0432\u043d\u0438\u0442\u044c."
+            "Заметная защита доступными внешними линиями не найдена. "
+            "Ни одна линия не уменьшает взвешенную среднюю скорость хотя бы на 0,2 п.п. "
+            "Посадка автоматически не рекомендована; доступные линии можно проверить вручную."
         )
     else:
         selection_reason = (
-            "\u0410\u0432\u0442\u043e\u043f\u043e\u0434\u0431\u043e\u0440 \u0434\u043e\u0431\u0430\u0432\u043b\u044f\u043b \u043b\u0438\u043d\u0438\u0438 \u043f\u043e \u0432\u043a\u043b\u0430\u0434\u0443 \u0432 \u0437\u0430\u0449\u0438\u0442\u0443 \u0438 \u043e\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u043b\u0441\u044f, "
-            "\u043a\u043e\u0433\u0434\u0430 \u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0430\u044f \u043f\u043e\u043b\u043e\u0441\u0430 \u0434\u0430\u0432\u0430\u043b\u0430 \u043c\u0430\u043b\u044b\u0439 \u043f\u0440\u0438\u0440\u043e\u0441\u0442. "
-            "\u041d\u0438\u0436\u0435 \u043c\u043e\u0436\u043d\u043e \u0432\u043a\u043b\u044e\u0447\u0430\u0442\u044c \u0438 \u043e\u0442\u043a\u043b\u044e\u0447\u0430\u0442\u044c \u043b\u044e\u0431\u044b\u0435 \u043b\u0438\u043d\u0438\u0438; \u043f\u043e\u043a\u0430\u0437\u0430\u0442\u0435\u043b\u0438 \u043f\u0435\u0440\u0435\u0441\u0447\u0438\u0442\u0430\u044e\u0442\u0441\u044f \u0434\u043b\u044f \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u0433\u043e \u043d\u0430\u0431\u043e\u0440\u0430."
+            "Полосы добавлены по снижению средней скорости ветра на поле с учётом частоты направлений. "
+            "Подбор остановлен: подходящие стороны исчерпаны либо следующая линия даёт менее 0,2 п.п. "
+            "дополнительного ослабления. Это настройка алгоритма, не норматив посадки. "
+            "Индекс RF показан для сравнения и не определяет расположение."
         )
 
     gis_available = any(item.get("landcover_samples") for item in candidate_gis)
@@ -621,7 +708,7 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
                 "to_sector": direction_names[round(wind_to_deg / 45) % 8],
                 "count": dominant_sector["event_count"],
             })
-        reduction = max(0.0, (baseline_risk - choice["risk"]) / baseline_risk * 100) if baseline_risk > 1e-9 else 0.0
+        reduction = (baseline_risk - choice["risk"]) / baseline_risk * 100 if baseline_risk > 1e-9 else None
         mode_wind = max(wind_scenarios, key=lambda item: item["event_count"])["wind_from"]
         mode_w = math.radians((mode_wind + 180) % 360)
         mode_ux, mode_uy = math.sin(mode_w), math.cos(mode_w)
@@ -638,6 +725,7 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
             "reduction_pct": reduction,
             "mean_wind_ratio": choice["wind_ratio"],
             "protected_share": choice["protected_share"],
+            "sheltered_share_10pct": choice["sheltered_share_10pct"],
             "length_m": choice["length_m"],
             "axis_azimuth_deg": candidates[choice["positions"][0]]["axis_azimuth_deg"] if choice["positions"] else 0.0,
             "wind_angle_deg": axis_wind_angle,
@@ -650,7 +738,40 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
             "zones": zone_coordinates,
             "gis_assessment": combine_assessments([candidate_gis[index] for index in choice["positions"]]),
             "gis_lines": [candidate_gis[index] for index in choice["positions"]],
+            "belt_marginal_wind_pp": {
+                str(index): max(0.0, (evaluate_belts([i for i in choice["positions"] if i != index])["wind_ratio"] - choice["wind_ratio"]) * 100)
+                for index in choice["positions"]
+            },
         })
+
+        # One direction at a time: the map must not combine incompatible winds.
+        size = 49
+        domain_points = list(polygon) + [p for i in choice["positions"] for p in (candidates[i]["a"],candidates[i]["b"])]
+        min_x, max_x = min(x for x, _ in domain_points), max(x for x, _ in domain_points)
+        min_y, max_y = min(y for _, y in domain_points), max(y for _, y in domain_points)
+        margin = height * 25
+        min_x, max_x = min_x-margin, max_x+margin
+        min_y, max_y = min_y-margin, max_y+margin
+        chosen_belts = [candidates[index] for index in choice["positions"]]
+        result_options[-1]["wind_field"] = {
+            "size": size,
+            "model": {"height": height, "porosity": porosity, "decay": 0.15, "taper_start_h": 15, "reach_h": 20},
+            "origin": [lon0, lat0],
+            "belts_xy": [{"a": belt["a"], "b": belt["b"]} for belt in chosen_belts],
+            "bounds_xy": [min_x,min_y,max_x,max_y],
+            "bounds": [geographic_xy(min_x, min_y, lon0, lat0), geographic_xy(max_x, max_y, lon0, lat0)],
+            "scenarios": [{
+                "wind_from": scenario["wind_from"], "sector_name": scenario["sector_name"],
+                "weight": scenario["weight"], "speed_ms": scenario["weather"]["wind_speed"],
+                **choice["direction_metrics"][si],
+                "field_mean_ratio": sum(min((impacts[(i, si)]["ratios"][j] for i in choice["positions"]), default=1.0) for j in range(len(points))) / len(points),
+                "field_min_ratio": min((impacts[(i, si)]["ratios"][j] for i in choice["positions"] for j in range(len(points))), default=1.0),
+                "ratios": [field_ratio(min_x + ix * (max_x - min_x) / (size - 1),
+                                       min_y + iy * (max_y - min_y) / (size - 1),
+                                       chosen_belts, scenario["wind_from"], height, porosity)
+                           for iy in range(size) for ix in range(size)],
+            } for si, scenario in enumerate(wind_scenarios)],
+        }
 
     selected_option = next(option for option in result_options if option["strips"] == selected_count)
     available_belts = [
@@ -662,6 +783,11 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
             "wind_sector_counts": [{ "sector_name": entry["sector_name"], "count": entry["event_count"] } for entry in candidates[index]["source_sectors"]],
             "line": candidate_lines[index],
             "gis_assessment": candidate_gis[index],
+            "field_wind_reduction_pct": (1-evaluate_belts([index])["wind_ratio"])*100,
+            "main_wind_angle_deg": math.degrees(math.asin(min(1.0, abs(
+                candidates[index]["axis_vector"][0] * math.cos(math.radians(mode_scenario["wind_from"]))
+                - candidates[index]["axis_vector"][1] * math.sin(math.radians(mode_scenario["wind_from"]))
+            )))),
         }
         for index in range(len(candidates))
     ]
@@ -677,6 +803,10 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
         "\u0432\u0441\u0435 \u0441\u0435\u043a\u0442\u043e\u0440\u044b \u0432\u0435\u0442\u0440\u0430 \u0432\u0437\u0432\u0435\u0448\u0435\u043d\u044b \u043f\u043e \u0447\u0438\u0441\u043b\u0443 \u0442\u0430\u043a\u0438\u0445 \u043d\u0430\u0431\u043b\u044e\u0434\u0435\u043d\u0438\u0439."
         if automatic_weather else "\u0417\u0430\u0434\u0430\u043d \u043e\u0434\u0438\u043d \u0440\u0443\u0447\u043d\u043e\u0439 \u0441\u0446\u0435\u043d\u0430\u0440\u0438\u0439 \u0438 \u043e\u0434\u043d\u043e \u043d\u0430\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435 \u0432\u0435\u0442\u0440\u0430."
     )
+    if wind_override is not None:
+        scenario_result["source"] = "архивная роза ветров, скорость задана пользователем"
+        scenario_result["basis"] = "Скорость и порывы заданы пользователем. Частоты направлений и остальные погодные параметры сохранены из архивного сценария."
+    scenario_result["wind_overridden"] = wind_override is not None
     scenario_result["wind_sector_name"] = mode_name
 
     placement_reason = (
@@ -685,8 +815,14 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
         "\u0414\u043e\u0441\u0442\u0443\u043f\u043d\u043e\u0441\u0442\u044c \u0437\u0435\u043c\u043b\u0438 \u0437\u0430 \u0433\u0440\u0430\u043d\u0438\u0446\u0435\u0439 \u043a\u043e\u043d\u0442\u0443\u0440\u0430, \u0434\u043e\u0440\u043e\u0433\u0438 \u0438 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u044f \u043f\u043e\u0441\u0430\u0434\u043a\u0438 \u043d\u0443\u0436\u043d\u043e \u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e."
     )
     
+    if custom_mode:
+        placement_reason = "Линии нарисованы пользователем и рассчитаны в указанных местах, в том числе внутри поля. Автоматический отступ не применяется. Проверка места по картам показана отдельно; конфликтные линии не скрываются из пользовательского сценария."
     selected_axis_azimuth = selected_option["axis_azimuth_deg"]
     return {
+        "design": {"species": species["id"], "species_name": species["name"], "height": height,
+                   "porosity": porosity, "note": SPECIES_NOTE, "placement_mode": "drawn" if custom_mode else "auto"},
+        "wind_profile": [profile_ratio(step, porosity) for step in range(21)],
+        "sample_count": len(points),
         "area_ha": area_m2 / 10_000,
         "area_m2": area_m2,
         "station_distance_km": station_distance_km,
@@ -702,16 +838,17 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
         "selected_belt_ids": selected_belt_ids,
         "recommended_belt_ids": recommended_belt_ids,
         "available_belts": available_belts,
-        "selection_tolerance_points": 5,
+        "excluded_sides": excluded_sides,
+        "selection_thresholds": {"min_mean_wind_gain": min_wind_gain},
         "selection_reason": selection_reason,
-        "planting_location": "outside_windward_perimeter",
+        "planting_location": "user_drawn" if custom_mode else "outside_windward_perimeter",
         "setback_m": setback_m,
         "orientation": {
             "axis_azimuth_deg": selected_axis_azimuth,
             "placement_reason": placement_reason,
         },
         "baseline_risk": baseline_risk,
-        "model_label": "сценарный индекс риска пыльной бури (Random Forest)",
+        "model_label": "экспериментальный балл погодной модели (Random Forest)",
         "options": result_options,
         "gis_method": {
             "layers": ["Copernicus DEM GLO-30", "ESA WorldCover 2021", "SoilGrids 250 m"],
@@ -757,6 +894,8 @@ def health() -> dict[str, Any]:
         "trees": len(model["trees"]),
         "region": REGION_NAME,
         "reference_scenario": model.get("reference_scenario"),
+        "species": SPECIES,
+        "species_note": SPECIES_NOTE,
         "gis": gis_status,
     }
 

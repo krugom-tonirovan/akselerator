@@ -46,7 +46,7 @@ export default function App() {
   const appNodes = useMemo(() => parseAppShell(appShell), []);
 
   useEffect(() => {
-    if (hostRef.current) mountLegacyApp(hostRef.current);
+    if (hostRef.current) return mountLegacyApp(hostRef.current);
   }, []);
 
   return (

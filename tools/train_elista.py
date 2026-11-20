@@ -19,6 +19,9 @@ from sklearn.metrics import average_precision_score, precision_score, recall_sco
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_PATH = ROOT / "model" / "elista_forest.json"
+# This supplied RP5 archive uses a fixed UTC+3 clock (verified against station
+# wind records for every year), not historical Europe/Moscow civil-time rules.
+RP5_ARCHIVE_UTC_OFFSET_HOURS = 3
 FEATURE_NAMES = [
     "temperature_c",
     "humidity_pct",
@@ -65,6 +68,11 @@ def parse_visibility(value: Any) -> float | None:
     return to_float(text)
 
 
+def maximum_valid_gust(wind_speed: float, candidates: list[float | None]) -> float:
+    """Use valid observations, never treat spreadsheet corruption as a wind gust."""
+    return max([wind_speed] + [value for value in candidates if value is not None and 0 <= value <= 75])
+
+
 def read_rp5(path: Path) -> dict[dt.datetime, dict[str, str]]:
     observations: dict[dt.datetime, dict[str, str]] = {}
     with path.open("r", encoding="cp1251", newline="") as stream:
@@ -85,7 +93,8 @@ def read_rp5(path: Path) -> dict[dt.datetime, dict[str, str]]:
                 timestamp = dt.datetime.strptime(row[time_index].strip(), "%d.%m.%Y %H:%M")
             except (IndexError, ValueError):
                 continue
-            observations[timestamp] = {name: row[index].strip() for name, index in indexes.items()}
+            timestamp_utc = timestamp - dt.timedelta(hours=RP5_ARCHIVE_UTC_OFFSET_HOURS)
+            observations[timestamp_utc] = {name: row[index].strip() for name, index in indexes.items()}
     return observations
 
 
@@ -107,6 +116,7 @@ def load_examples(meteo_path: Path, rp5_path: Path) -> tuple[np.ndarray, np.ndar
     labels: list[int] = []
     years: list[int] = []
     skipped = {"no_rp5_timestamp": 0, "invalid_code": 0, "missing_weather_features": 0}
+    invalid_gust_values = 0
 
     for row in rows:
         try:
@@ -133,7 +143,8 @@ def load_examples(meteo_path: Path, rp5_path: Path) -> tuple[np.ndarray, np.ndar
 
         gust_candidates = [wind_speed, to_float(row[13])]
         gust_candidates.extend(to_float(rp5_row[name]) for name in ("Ff", "ff10", "ff3"))
-        gust_speed = max(value for value in gust_candidates if value is not None)
+        invalid_gust_values += sum(value is not None and not 0 <= value <= 75 for value in gust_candidates)
+        gust_speed = maximum_valid_gust(wind_speed, gust_candidates)
 
         visibility = parse_visibility(rp5_row["VV"])
         # Only 300 rows have a blank RP5 visibility entry; 10 km is the most frequent report.
@@ -163,7 +174,7 @@ def load_examples(meteo_path: Path, rp5_path: Path) -> tuple[np.ndarray, np.ndar
     year_array = np.asarray(years, dtype=np.int16)
     if X.ndim != 2 or X.shape[1] != len(FEATURE_NAMES) or len(np.unique(y)) != 2:
         raise RuntimeError("Not enough valid positive and negative examples to train the classifier.")
-    return X, y, year_array, {"skipped_rows": skipped, "meteo_rows": sheet.max_row - 1, "rp5_rows": len(rp5)}
+    return X, y, year_array, {"skipped_rows": skipped, "meteo_rows": sheet.max_row - 1, "rp5_rows": len(rp5), "invalid_gust_values": invalid_gust_values}
 
 
 def new_forest() -> RandomForestClassifier:
@@ -254,7 +265,7 @@ def main() -> None:
     final_model = new_forest().fit(X, y)
     positive_class_index = list(final_model.classes_).index(1)
     artifact = {
-        "schema_version": 1,
+        "schema_version": 2,
         "name": "Random Forest Элиста · пыльные бури",
         "features": FEATURE_NAMES,
         "reference_scenario": default_scenario,
@@ -265,10 +276,13 @@ def main() -> None:
             "label_codes": "meteo.ru: Погода в срок = 30..35; code 9 excluded",
             "meteo_file": meteo_path.name,
             "rp5_file": rp5_path.name,
+            "time_alignment": {"join_timezone": "UTC", "rp5_archive_utc_offset_hours": RP5_ARCHIVE_UTC_OFFSET_HOURS,
+                               "basis": "Fixed clock in supplied archive; wind cross-check by year, see docs/DATA_AUDIT.md"},
             "rows": int(len(y)),
             "positive_rows": int(y.sum()),
             "negative_rows": int(len(y) - y.sum()),
             "skipped_rows": load_stats["skipped_rows"],
+            "quality_controls": {"ignored_invalid_gust_values": load_stats["invalid_gust_values"], "maximum_gust_ms": 75},
             "validation": validation,
             "classifier": {
                 "type": "sklearn.ensemble.RandomForestClassifier",
