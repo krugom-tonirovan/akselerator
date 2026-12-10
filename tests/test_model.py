@@ -97,6 +97,35 @@ class SimulationTests(unittest.TestCase):
         self.assertGreater(segment[0][1],50)
         self.assertTrue(server.line_is_outside_polygon(*segment,polygon,min_clearance_m=5))
 
+    def test_adjacent_recommended_belts_meet_at_the_outer_corner(self):
+        result = server.simulate({'polygon': FIELD_181})
+        option = next(option for option in result['options'] if option['recommended'])
+        first, second = option['wind_field']['belts_xy']
+        self.assertEqual(len(set(first.values()) & set(second.values())), 1)
+        first_line, second_line = option['lines']
+        self.assertEqual(len(set(map(tuple, first_line)) & set(map(tuple, second_line))), 1)
+        polygon, _, _ = server.local_polygon(FIELD_181)
+        for belt in (first, second):
+            self.assertTrue(server.line_is_outside_polygon(belt['a'], belt['b'], polygon, min_clearance_m=5))
+        self.assertAlmostEqual(option['length_m'], sum(math.dist(belt['a'], belt['b']) for belt in (first, second)))
+
+    def test_mapped_corner_conflict_keeps_usable_unjoined_sides(self):
+        east = max(point[0] for point in POLYGON)
+        south = min(point[1] for point in POLYGON)
+
+        def corner_water(lines):
+            return [{
+                'available': True, 'landcover_samples': 100, 'warnings': [],
+                'blocked': any(lon > east and lat < south for lon, lat in line),
+            } for line in lines]
+
+        with patch.object(server, 'assess_belts', side_effect=corner_water):
+            result = server.simulate({'polygon': POLYGON, 'weather': dict(WEATHER, wind_from=135)})
+        self.assertEqual(len(result['available_belts']), 2)
+        self.assertEqual(result['selected_strips'], 2)
+        for belt in result['available_belts']:
+            self.assertFalse(corner_water([belt['line']])[0]['blocked'])
+
     def test_taller_belt_increases_shelter_on_fixed_plan(self):
         a=self.simulate({'height':8,'selected_belts':[0]})['options'][0]
         b=self.simulate({'height':25,'selected_belts':[0]})['options'][0]

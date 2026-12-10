@@ -120,10 +120,12 @@
 
       <section class="map-panel" aria-label="Карта и варианты размещения">
         <div class="map-viewport" id="map-viewport" role="application" aria-label="Карта. Перетаскивайте для перемещения, колесо мыши — масштаб.">
-          <div class="tile-layer" id="tile-layer" aria-hidden="true"></div>
-          <div class="map-fallback" id="map-fallback" hidden><div class="fallback-contours"></div><span>Не удалось загрузить карту. Проверьте доступ к интернету и OpenStreetMap/Esri. Расчёт модели работает отдельно.</span></div>
-          <canvas id="wind-canvas" class="wind-canvas" aria-label="Расчётное поле скорости ветра; численные результаты показаны в панели справа"></canvas>
-          <svg class="map-overlay" id="map-overlay" aria-hidden="true" preserveAspectRatio="none"><defs><clipPath id="parcel-clip" clipPathUnits="userSpaceOnUse"><path id="parcel-clip-path"></path></clipPath><marker id="zone-arrow-head" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 7 3.5 0 7Z" fill="#537753"></path></marker></defs><g id="parcel-layer"></g><g id="zone-layer" clip-path="url(#parcel-clip)"></g><g id="recommendation-layer"></g><g id="custom-belt-layer"></g><g id="drawing-layer"></g></svg>
+          <div class="map-scene" id="map-scene">
+            <div class="tile-layer" id="tile-layer" aria-hidden="true"></div>
+            <div class="map-fallback" id="map-fallback" hidden><div class="fallback-contours"></div><span>Не удалось загрузить карту. Проверьте доступ к интернету и OpenStreetMap/Esri. Расчёт модели работает отдельно.</span></div>
+            <canvas id="wind-canvas" class="wind-canvas" aria-label="Расчётное поле скорости ветра; численные результаты показаны в панели справа"></canvas>
+            <svg class="map-overlay" id="map-overlay" aria-hidden="true" preserveAspectRatio="none"><defs><clipPath id="parcel-clip" clipPathUnits="userSpaceOnUse"><path id="parcel-clip-path"></path></clipPath><marker id="zone-arrow-head" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 7 3.5 0 7Z" fill="#537753"></path></marker></defs><g id="parcel-layer"></g><g id="zone-layer" clip-path="url(#parcel-clip)"></g><g id="recommendation-layer"></g><g id="custom-belt-layer"></g><g id="drawing-layer"></g></svg>
+          </div>
           <div class="map-top-left">
             <div class="map-coordinates" id="map-coordinates">46.37° с. ш. &nbsp; 44.33° в. д.</div>
           </div>
@@ -166,7 +168,7 @@
         </div>
 
         <div class="results-content" id="results-content" hidden>
-          <div class="results-header"><div><div class="eyebrow">РЕЗУЛЬТАТ · СЦЕНАРИЙ</div><h2>Эффект лесополос</h2></div><div class="result-actions"><button id="report-button" class="export-button" type="button" title="Скачать понятный отчёт" aria-label="Скачать отчёт"><svg viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6"/></svg></button><button id="export-button" class="export-button" type="button" title="Скачать GeoJSON" aria-label="Скачать план GeoJSON"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg></button></div></div>
+          <div class="results-header"><div><div class="eyebrow">РЕЗУЛЬТАТ · СЦЕНАРИЙ</div><h2>Эффект лесополос</h2></div><div class="result-actions"><button id="report-preview-button" class="report-preview-button" type="button" title="Открыть отчёт для печати или сохранения в PDF">Отчёт</button><button id="report-button" class="export-button" type="button" title="Скачать отчёт HTML" aria-label="Скачать отчёт HTML"><svg viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6"/></svg></button><button id="export-button" class="export-button" type="button" title="Скачать GeoJSON" aria-label="Скачать план GeoJSON"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg></button></div></div>
           <p class="result-sector" id="result-sector">Выбранный сектор ветра</p>
           <div class="effect-summary" id="effect-summary">
             <p class="metric-caption">Средняя скорость ветра на всём поле</p>
@@ -187,7 +189,37 @@
             <p class="metric-limit">Расчёт по упрощённой модели ветра. Порог 10% обозначает зону на карте, а не границу безопасности от эрозии.</p>
             <small id="species-result" class="species-result">—</small>
           </div>
-          <div class="result-divider"></div>
+          <div class="result-tabs" id="result-tabs" role="tablist" aria-label="Детали сценария">
+            <button id="wind-tab" type="button" role="tab" aria-selected="true" aria-controls="wind-results">Ветер</button>
+            <button id="comparison-tab" type="button" role="tab" aria-selected="false" aria-controls="comparison-results">Сравнение</button>
+            <button id="belts-tab" type="button" role="tab" aria-selected="false" aria-controls="belt-results">Полосы</button>
+          </div>
+          <section class="result-tab-panel" id="wind-results" role="tabpanel" aria-labelledby="wind-tab">
+            <div class="wind-rose-card" id="wind-direction-overview">
+              <h3 id="wind-rose-title">Роза ветров</h3>
+              <p class="chart-note" id="wind-rose-source"></p>
+              <div id="wind-rose"></div>
+              <div id="direction-comparison"></div>
+              <small class="chart-note">Выберите направление на розе или в таблице. Все строки относятся к выбранной схеме.</small>
+            </div>
+            <div class="wind-profile-card">
+              <h3>Скорость ветра за полосой</h3>
+              <label class="chart-control" id="profile-belt-control" for="profile-belt"><span>Полоса на карте</span><select id="profile-belt"></select></label>
+              <div id="speed-profile"></div>
+              <small class="chart-note" id="speed-profile-note"></small>
+            </div>
+            <details class="scenario-result"><summary>Условия расчёта</summary><p id="result-scenario-summary">—</p><small id="result-scenario-basis">—</small></details>
+          </section>
+          <section class="result-tab-panel" id="comparison-results" role="tabpanel" aria-labelledby="comparison-tab" hidden>
+            <div class="variant-comparison-card">
+              <h3>Сравнение при одном ветре</h3>
+              <label class="chart-control" for="comparison-option"><span>Сравнить с</span><select id="comparison-option"></select></label>
+              <div id="variant-comparison"></div>
+            </div>
+            <div class="options-heading"><span>СХЕМЫ РАЗМЕЩЕНИЯ</span><span>скорость после посадки</span></div>
+            <div class="option-list" id="option-list"></div>
+          </section>
+          <section class="result-tab-panel" id="belt-results" role="tabpanel" aria-labelledby="belts-tab" hidden>
            <div class="recommendation-heading"><div><h3>Предварительный вариант размещения</h3><span id="recommendation-summary">—</span></div><span class="recommendation-check recommendation-review">!</span></div>
           <div class="placement-reason"><strong>Где предлагается посадка</strong><p id="placement-reason-text">—</p><small id="placement-wind-angle"></small></div>
           <div class="selection-reason"><strong>Почему столько полос</strong><p id="selection-reason-text">—</p></div>
@@ -199,12 +231,9 @@
              <div id="gis-assessment-details" class="gis-assessment-details"></div>
              <small>Уклон рассчитывается и показывается, но пока не меняет размещение. Карта выявляет отмеченные на ней застройку и воду, однако кадастровые границы, дороги и зоны аэропортов не загружены. Права на землю, грунтовые воды и фактический анализ почвы не проверяются; линию нельзя считать разрешённой к посадке без местной проверки.</small>
            </div>
-          <div class="scenario-result"><strong>Погодный сценарий</strong><p id="result-scenario-summary">—</p><small id="result-scenario-basis">—</small></div>
-          <div class="wind-profile-card"><div class="profile-head"><span>СКОРОСТЬ ВЕТРА ЗА ПОЛОСОЙ</span><span id="profile-height">H = 15 м</span></div><svg class="profile-chart" id="profile-chart" viewBox="0 0 300 100" preserveAspectRatio="none" aria-label="График изменения скорости ветра"><defs><linearGradient id="profile-fill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#6c9b69" stop-opacity=".25"/><stop offset="1" stop-color="#6c9b69" stop-opacity="0"/></linearGradient></defs><path class="profile-grid" d="M22 12H292M22 48H292M22 84H292"/><path id="profile-area" class="profile-area"/><path id="profile-line" class="profile-line"/><line class="profile-bar" x1="22" y1="12" x2="22" y2="84"/><circle id="profile-dot" class="profile-dot" r="3"/></svg><div class="profile-axis"><span>0H</span><span>5H</span><span>10H</span><span>15H</span><span>20H</span></div></div>
-          <div class="options-heading"><span>СРАВНЕНИЕ ЧИСЛА ПОЛОС</span><span>скорость после посадки</span></div>
-          <div class="option-list" id="option-list"></div>
           <div class="belt-selection-heading"><strong>&#1054;&#1090;&#1076;&#1077;&#1083;&#1100;&#1085;&#1099;&#1077;&#32;&#1083;&#1077;&#1089;&#1086;&#1087;&#1086;&#1083;&#1086;&#1089;&#1099;</strong><small>&#1042;&#1082;&#1083;&#1102;&#1095;&#1072;&#1081;&#1090;&#1077;&#32;&#1080;&#1083;&#1080;&#32;&#1086;&#1090;&#1082;&#1083;&#1102;&#1095;&#1072;&#1081;&#1090;&#1077;&#32;&#1083;&#1080;&#1085;&#1080;&#1080;&#59;&#32;&#1088;&#1072;&#1089;&#1095;&#1105;&#1090;&#32;&#1086;&#1073;&#1085;&#1086;&#1074;&#1080;&#1090;&#1089;&#1103;&#46;</small></div>
           <div class="belt-toggle-list" id="belt-toggle-list" aria-label="&#1042;&#1082;&#1083;&#1102;&#1095;&#1077;&#1085;&#1080;&#1077;&#32;&#1083;&#1077;&#1089;&#1086;&#1087;&#1086;&#1083;&#1086;&#1089;"></div>
+          </section>
           <details class="model-details" id="model-details">
             <summary>Технические подробности: балл погодной модели</summary>
             <p>Для выбранного ветра: <span id="risk-before">—</span> → <span id="risk-after">—</span> из 100.</p>

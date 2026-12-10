@@ -1,7 +1,11 @@
 import { createWindOverlay } from './windOverlay.js';
+import { clientReport } from './clientReport.js';
+import { DIR_NAMES, escapeHtml, formatLength, formatNumber, stripLabel } from './resultFormat.js';
+import { directionRows, directionSource, directionTable, speedProfile, windMetrics, windRose } from './windCharts.js';
 
 export function mountLegacyApp(host) {
   const mapEl = host.querySelector('#map-viewport');
+  const mapScene = host.querySelector('#map-scene');
   const tileLayer = host.querySelector('#tile-layer');
   const overlay = host.querySelector('#map-overlay');
   const parcelLayer = host.querySelector('#parcel-layer');
@@ -21,7 +25,6 @@ export function mountLegacyApp(host) {
       attribution: 'Source: Esri, Maxar, Earthstar Geographics, GIS User Community',
     },
   };
-  const DIR_NAMES = ['С', 'СВ', 'В', 'ЮВ', 'Ю', 'ЮЗ', 'З', 'СЗ'];
   const state = {
     center: { lat: REGION.lat, lon: REGION.lon },
     zoom: REGION.zoom,
@@ -41,7 +44,6 @@ export function mountLegacyApp(host) {
     drawGesture: null,
     draggingVertex: false,
     drawPath: null,
-    panning: false,
     panStart: null,
     tileGeneration: 0,
     loadedTiles: 0,
@@ -52,6 +54,9 @@ export function mountLegacyApp(host) {
     referenceScenario: null,
     species: [],
     windDirection: 0,
+    comparisonIndex: null,
+    profileBeltId: null,
+    highlightedBeltId: null,
     windEdited: false,
     placementMode: 'auto',
     customBelts: [],
@@ -83,12 +88,12 @@ export function mountLegacyApp(host) {
     const scenario = field?.scenarios[state.windDirection] || field?.scenarios[0];
     windOverlay.update(field, scenario, state.parcel, state.showWithout);
     if (scenario) {
-      renderDirectionMetrics();
       $('wind-speed-max').textContent = `${formatNumber(scenario.speed_ms)} м/с`;
       $('wind-incoming').textContent = `${formatNumber(scenario.speed_ms)} м/с`;
       $('wind-sector-mean').textContent = `${formatNumber(scenario.speed_ms*(state.showWithout ? 1 : scenario.field_mean_ratio),2)} м/с`;
       updateWindPresentation(scenario.wind_from);
-      $('wind-view-note').textContent = `${state.showWithout ? 'Без полос' : 'С выбранными полосами'} · ${scenario.sector_name}, ${formatNumber(scenario.weight*100)}% наблюдений. Короткие и медленные штрихи показывают ослабление ветра. Движение ускорено.`;
+      const frequency = state.result.direction_counts?.length ? `, ${formatNumber(scenario.weight*100)}% наблюдений` : '';
+      $('wind-view-note').textContent = `${state.showWithout ? 'Без полос' : 'С выбранными полосами'} · ${scenario.sector_name}${frequency}. Короткие и медленные штрихи показывают ослабление ветра. Движение ускорено.`;
     }
   }
 
@@ -98,16 +103,16 @@ export function mountLegacyApp(host) {
     if (!sector) return;
     const area = state.result.area_ha;
     const share = sector.sheltered_share_10pct;
-    const meanSpeed = sector.speed_ms*sector.field_mean_ratio;
-    const reduction = (1-sector.field_mean_ratio)*100;
-    $('result-sector').textContent = `Ветер из ${sector.sector_name} · ${formatNumber(sector.weight*100)}% наблюдений`;
+    const { meanSpeed, reductionPct, shelteredHa } = windMetrics(sector, area);
+    const frequency = state.result.direction_counts?.length ? ` · ${formatNumber(sector.weight*100)}% наблюдений` : '';
+    $('result-sector').textContent = `Ветер из ${sector.sector_name}${frequency}`;
     const downwind = DIR_NAMES[Math.round((sector.wind_from+180)/45)%8];
     $('result-scenario-summary').textContent = `${sector.sector_name} → ${downwind} · ветер ${formatNumber(sector.speed_ms)} м/с · порывы ${formatNumber(state.result.scenario.wind_gust)} м/с`;
     $('speed-before').textContent = formatNumber(sector.speed_ms,2);
     $('speed-after').textContent = formatNumber(meanSpeed,2);
-    $('wind-reduction').textContent = `${formatNumber(reduction,1)}%`;
+    $('wind-reduction').textContent = `${formatNumber(reductionPct,1)}%`;
     $('wind-reduction-note').textContent = `среднее ослабление · на ${formatNumber(sector.speed_ms-meanSpeed,2)} м/с`;
-    $('sheltered-area').textContent = `${formatNumber(area*share,1)} га`;
+    $('sheltered-area').textContent = `${formatNumber(shelteredHa,1)} га`;
     $('sheltered-share').textContent = `${formatNumber(share*100,1)}% от ${formatNumber(area,1)} га`;
     $('coverage-fill').style.width = `${share*100}%`;
     $('coverage-explanation').textContent = `В этой зоне скорость не выше ${formatNumber(sector.speed_ms*.9,2)} м/с. На остальной площади ослабление меньше 10%.`;
@@ -120,6 +125,66 @@ export function mountLegacyApp(host) {
     $('risk-after').textContent = formatNumber(sector.risk*100,1);
     $('aggregate-index').textContent = `По всей розе ветров: ${formatNumber(state.result.baseline_risk*100,1)} → ${formatNumber(option.risk*100,1)} из 100.`;
   }
+
+  function renderWindOverview(option) {
+    const rows = directionRows(state.result, option);
+    $('wind-rose-title').textContent = state.result.direction_counts?.length ? 'Роза ветров' : 'Направление ветра';
+    $('wind-rose-source').textContent = directionSource(state.result);
+    $('wind-rose').innerHTML = windRose(rows, state.windDirection, true);
+    $('direction-comparison').innerHTML = directionTable(rows, state.windDirection, true);
+  }
+
+  function selectWindDirection(index) {
+    if (!state.options[state.activeOption]?.wind_field.scenarios[index]) return;
+    state.windDirection = index;
+    $('wind-direction').value = String(index);
+    $('wind-direction-overview').querySelectorAll('[data-wind-index]').forEach(control => {
+      const active = Number(control.dataset.windIndex) === index;
+      control.setAttribute('aria-pressed', String(active));
+      (control.closest('tr') || control).classList.toggle('is-active', active);
+    });
+    renderDirectionMetrics();
+    renderProfile();
+    renderOptions(state.options);
+    renderComparison();
+    renderWind();
+  }
+
+  const resultTabs = [...$('result-tabs').querySelectorAll('[role="tab"]')];
+  function showResultTab(selected) {
+    for (const tab of resultTabs) {
+      const active = tab === selected;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      $(tab.getAttribute('aria-controls')).hidden = !active;
+    }
+  }
+  showResultTab(resultTabs[0]);
+  resultTabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => showResultTab(tab));
+    tab.addEventListener('keydown', event => {
+      let next;
+      if (event.key === 'ArrowRight') next = (index + 1) % resultTabs.length;
+      if (event.key === 'ArrowLeft') next = (index + resultTabs.length - 1) % resultTabs.length;
+      if (event.key === 'Home') next = 0;
+      if (event.key === 'End') next = resultTabs.length - 1;
+      if (next == null) return;
+      event.preventDefault();
+      showResultTab(resultTabs[next]);
+      resultTabs[next].focus();
+    });
+  });
+  const windOverview = $('wind-direction-overview');
+  windOverview.addEventListener('click', event => {
+    const control = event.target.closest('[data-wind-index]');
+    if (control) selectWindDirection(Number(control.dataset.windIndex));
+  });
+  windOverview.addEventListener('keydown', event => {
+    const sector = event.target.closest('.rose-sector[data-wind-index]');
+    if (!sector || (event.key !== 'Enter' && event.key !== ' ')) return;
+    event.preventDefault();
+    selectWindDirection(Number(sector.dataset.windIndex));
+  });
 
   // Keep reopen controls outside the panels; resize observer redraws the map.
   function setPanelCollapsed(name, collapsed) {
@@ -178,7 +243,13 @@ export function mountLegacyApp(host) {
     const c = lonLatToWorld(state.center.lon, state.center.lat);
     return { x: rect.width / 2 + p.x - c.x, y: rect.height / 2 + p.y - c.y };
   }
+  function clearPanPreview() {
+    state.panStart = null;
+    mapEl.classList.remove('is-panning');
+    mapScene.style.transform = '';
+  }
   function renderTiles() {
+    if (state.panStart) clearPanPreview();
     const rect = mapEl.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const generation = ++state.tileGeneration;
@@ -321,22 +392,33 @@ export function mountLegacyApp(host) {
       });
     }
     if (option?.lines && state.placementMode !== 'drawn') {
+      const endpointCounts = new Map();
+      for (const line of option.lines) {
+        for (const point of line) {
+          const key = point.join(',');
+          endpointCounts.set(key, (endpointCounts.get(key) ?? 0) + 1);
+        }
+      }
+      const outlines = [], strokes = [], markers = [];
       option.lines.forEach((line, lineIndex) => {
+        const beltId = option.belt_ids?.[lineIndex] ?? lineIndex;
         const path = line.map(([lon, lat], index) => {
           const p = geoToScreen(lon, lat);
           return `${index ? 'L' : 'M'}${p.x.toFixed(1)},${p.y.toFixed(1)}`;
         }).join(' ');
-        recommendationLayer.appendChild(svgNode('path', { d: path, class: 'recommendation-line is-provisional' }));
-        recommendationLayer.appendChild(svgNode('path', { d: path, class: 'recommendation-core is-provisional' }));
+        outlines.push(svgNode('path', { d: path, class: 'recommendation-line is-provisional' }));
+        strokes.push(svgNode('path', { d: path, 'data-map-belt': beltId, class: `recommendation-core is-provisional${state.highlightedBeltId === beltId ? ' is-focused' : ''}` }));
         line.forEach(([lon, lat]) => {
+          if (endpointCounts.get(`${lon},${lat}`) > 1) return;
           const p = geoToScreen(lon, lat);
-          recommendationLayer.appendChild(svgNode('circle', { cx: p.x, cy: p.y, r: 3, class: 'recommendation-end is-provisional' }));
+          markers.push(svgNode('circle', { cx: p.x, cy: p.y, r: 3, class: 'recommendation-end is-provisional' }));
         });
         const mid = geoToScreen((line[0][0]+line[1][0])/2,(line[0][1]+line[1][1])/2);
         const label = svgNode('text', {x:mid.x+9,y:mid.y-8,class:'belt-map-number'});
-        label.textContent = String((option.belt_ids?.[lineIndex] ?? lineIndex)+1);
-        recommendationLayer.appendChild(label);
+        label.textContent = String(beltId + 1);
+        markers.push(label);
       });
+      recommendationLayer.append(...outlines, ...strokes, ...markers);
     }
     if (state.drawing && state.drawPoints.length > 0) {
       const screenPoints = state.drawPoints.map(({ lon, lat }) => geoToScreen(lon, lat));
@@ -561,9 +643,6 @@ export function mountLegacyApp(host) {
     $('wind-map-label').textContent = `${sourceName} → ${destName}`;
     $('wind-map-icon').style.transform = `rotate(${to - 90}deg)`;
   }
-  function formatNumber(value, digits = 1) {
-    return new Intl.NumberFormat('ru-RU', { maximumFractionDigits: digits }).format(Number(value));
-  }
   function renderScenarioCard(scenario) {
     if (!scenario) return;
     const automatic = !scenario.wind_overridden && (!scenario.source || scenario.source.includes('архив'));
@@ -595,15 +674,51 @@ export function mountLegacyApp(host) {
     }
     return payload;
   }
-  function renderProfile(height) {
-    const ratios = state.result.wind_profile;
-    const coords = ratios.map((ratio, index) => ({ x: 22 + index * 13.5, y: 84 - ratio * 72 }));
-    const d = coords.map((point, index) => `${index ? 'L' : 'M'}${point.x.toFixed(2)},${point.y.toFixed(2)}`).join(' ');
-    $('profile-line').setAttribute('d', d);
-    $('profile-area').setAttribute('d', `${d} L292,84 L22,84 Z`);
-    $('profile-dot').setAttribute('cx', coords[0].x);
-    $('profile-dot').setAttribute('cy', coords[0].y);
-    $('profile-height').textContent = `H = ${height} м · U/U₀`;
+  function renderProfile() {
+    const option = state.options[state.activeOption];
+    const field = option.wind_field;
+    const select = $('profile-belt');
+    const ids = option.belt_ids;
+    $('profile-belt-control').hidden = !ids.length;
+    select.replaceChildren(...ids.map(id => new Option(`№${id + 1}`, String(id))));
+    if (!ids.includes(state.profileBeltId)) state.profileBeltId = ids[0] ?? null;
+    select.value = String(state.profileBeltId);
+    if (!ids.length) {
+      $('speed-profile').replaceChildren();
+      $('speed-profile-note').textContent = 'Включите лесополосу, чтобы увидеть профиль скорости.';
+      return;
+    }
+    const belt = field.belts_xy[ids.indexOf(state.profileBeltId)];
+    const sector = field.scenarios[state.windDirection];
+    $('speed-profile').innerHTML = speedProfile(field, sector, belt);
+    $('speed-profile-note').textContent = 'Сечение по ветру через середину одной полосы. Пунктир показывает исходную скорость.';
+  }
+
+  function renderComparison() {
+    const option = state.options[state.activeOption];
+    const sector = option.wind_field.scenarios[state.windDirection];
+    const select = $('comparison-option');
+    const alternatives = state.options.flatMap((item, index) => index === state.activeOption ? [] : [index]);
+    if (state.comparisonIndex !== -1 && !alternatives.includes(state.comparisonIndex)) {
+      state.comparisonIndex = alternatives.findLast(index => index < state.activeOption) ?? alternatives[0] ?? -1;
+    }
+    select.replaceChildren(new Option('Без полос', '-1'), ...alternatives.map(index => new Option(stripLabel(state.options[index].strips), String(index))));
+    select.value = String(state.comparisonIndex);
+    const other = state.options[state.comparisonIndex];
+    const current = windMetrics(sector, state.result.area_ha);
+    const compared = other ? windMetrics(other.wind_field.scenarios[state.windDirection], state.result.area_ha) : { meanSpeed: sector.speed_ms, shelteredHa: 0 };
+    $('variant-comparison').innerHTML = `<p class="chart-note">Ветер из ${escapeHtml(sector.sector_name)} · ${formatNumber(sector.speed_ms, 2)} м/с</p>
+      <table class="variant-table" aria-label="Сравнение схем лесополос"><thead><tr><th scope="col">Показатель</th><th scope="col">Выбрано<br>${stripLabel(option.strips)}</th><th scope="col">${other ? stripLabel(other.strips) : 'Без полос'}</th></tr></thead><tbody>
+      <tr><th scope="row">Скорость</th><td>${formatNumber(current.meanSpeed, 2)} м/с</td><td>${formatNumber(compared.meanSpeed, 2)} м/с</td></tr>
+      <tr><th scope="row">Зона ≥10%</th><td>${formatNumber(current.shelteredHa)} га</td><td>${formatNumber(compared.shelteredHa)} га</td></tr>
+      <tr><th scope="row">Длина посадки</th><td>${formatLength(option.length_m)}</td><td>${formatLength(other?.length_m ?? 0)}</td></tr>
+      </tbody></table>`;
+  }
+
+  function highlightBelt(id) {
+    state.highlightedBeltId = id;
+    overlay.querySelectorAll('[data-map-belt]').forEach(path => path.classList.toggle('is-focused', Number(path.dataset.mapBelt) === id));
+    $('belt-toggle-list').querySelectorAll('[data-focus-belt]').forEach(button => button.setAttribute('aria-pressed', String(Number(button.dataset.focusBelt) === id)));
   }
 
   function beltLength(line) {
@@ -658,7 +773,9 @@ export function mountLegacyApp(host) {
       const [a,b]=line.map(p=>geoToScreen(p[0],p[1]));
       const d=`M${a.x},${a.y} L${b.x},${b.y}`;
       if(!draft)layer.append(svgNode('path',{d,class:'recommendation-line'}));
-      layer.append(svgNode('path',{d,class:draft ? 'custom-belt-draft' : `custom-belt-line${enabled ? '' : ' is-disabled'}`}));
+      const stroke = svgNode('path', { d, class: draft ? 'custom-belt-draft' : `custom-belt-line${enabled ? '' : ' is-disabled'}${index !== null && state.highlightedBeltId === index ? ' is-focused' : ''}` });
+      if (index !== null) stroke.dataset.mapBelt = index;
+      layer.append(stroke);
       for(const p of [a,b])layer.append(svgNode('circle',{cx:p.x,cy:p.y,r:draft?5:4,class:'custom-belt-end'}));
       if(index!==null){const label=svgNode('text',{x:(a.x+b.x)/2+9,y:(a.y+b.y)/2-8,class:'belt-map-number'});label.textContent=String(index+1);layer.append(label);}
     };
@@ -705,6 +822,8 @@ export function mountLegacyApp(host) {
     const selected = new Set(selectedIds || []);
     const recommended = new Set(state.recommendedBeltIds || []);
     belts.forEach((belt) => {
+      const group = document.createElement('div');
+      group.className = 'belt-result-row';
       const row = document.createElement('label');
       row.className = 'belt-toggle';
       const checkbox = document.createElement('input');
@@ -732,7 +851,24 @@ export function mountLegacyApp(host) {
       copy.appendChild(impact);
       if (state.placementMode === 'drawn') impact.textContent=`${marginal == null ? 'Отдельное ослабление' : 'Вклад в текущий набор'}: ${formatNumber(marginal ?? belt.field_wind_reduction_pct,2)} п.п. по всей розе ветров`;
       row.append(checkbox, copy);
-      list.appendChild(row);
+      group.append(row);
+      if (selected.has(belt.id)) {
+        const locate = document.createElement('button');
+        locate.type = 'button';
+        locate.className = 'belt-focus-button';
+        locate.dataset.focusBelt = belt.id;
+        locate.textContent = 'На карте';
+        locate.setAttribute('aria-label', `Подсветить полосу ${belt.id + 1} на карте`);
+        locate.setAttribute('aria-pressed', String(state.highlightedBeltId === belt.id));
+        locate.addEventListener('click', () => {
+          highlightBelt(state.highlightedBeltId === belt.id ? null : belt.id);
+          state.profileBeltId = belt.id;
+          renderProfile();
+          if (window.innerWidth <= 680) mapEl.scrollIntoView({ block: 'nearest' });
+        });
+        group.append(locate);
+      }
+      list.append(group);
     });
     if (!belts.length) {
       const emptyNote = document.createElement('small');
@@ -760,6 +896,10 @@ export function mountLegacyApp(host) {
     }
     if (!excludedList.children.length) excludedList.textContent = 'Все подходящие стороны доступны в списке полос.';
     renderDirectionMetrics();
+    renderWindOverview(option);
+    renderProfile();
+    renderComparison();
+    if (!option.belt_ids.includes(state.highlightedBeltId)) highlightBelt(null);
     const design = state.result.design;
     $('species-result').textContent = `${design.species_name} · H = ${design.height} м · p = ${design.porosity} · условный сценарий`;
     $('recommendation-summary').textContent = `${stripLabel(option.strips)} \u00b7 ${formatLength(option.length_m)} \u00b7 \u0441\u043d\u0430\u0440\u0443\u0436\u0438 \u043f\u043e\u043b\u044f`;
@@ -859,16 +999,6 @@ export function mountLegacyApp(host) {
       addRow(`Полоса ${index + 1}`, facts.join('; ') || 'Нет данных по этой линии.');
     });
   }
-  function stripLabel(count) {
-    if (count === 0) return '\u0411\u0435\u0437 \u043b\u0435\u0441\u043e\u043f\u043e\u043b\u043e\u0441';
-    const lastTwo = count % 100;
-    const last = count % 10;
-    const noun = lastTwo >= 11 && lastTwo <= 14 ? '\u043f\u043e\u043b\u043e\u0441' : last === 1 ? '\u043f\u043e\u043b\u043e\u0441\u0430' : last >= 2 && last <= 4 ? '\u043f\u043e\u043b\u043e\u0441\u044b' : '\u043f\u043e\u043b\u043e\u0441';
-    return `${count} ${noun}`;
-  }
-  function formatLength(meters) {
-    return meters >= 1000 ? `${(meters / 1000).toFixed(1)} \u043a\u043c` : `${Math.round(meters)} \u043c`;
-  }
   async function calculate(selectedBeltIds = null) {
     if (!state.parcel) return;
     if (!Array.isArray(selectedBeltIds)) selectedBeltIds = null;
@@ -905,7 +1035,8 @@ export function mountLegacyApp(host) {
       directionSelect.replaceChildren();
       data.options[state.activeOption].wind_field.scenarios.forEach((item, index) => {
         const choice = document.createElement('option');
-        choice.value = index; choice.textContent = `${item.sector_name} · ${formatNumber(item.weight*100)}% наблюдений`;
+        choice.value = index;
+        choice.textContent = data.direction_counts?.length ? `${item.sector_name} · ${formatNumber(item.weight*100)}% наблюдений` : item.sector_name;
         directionSelect.appendChild(choice);
       });
       state.windDirection = Math.min(state.windDirection, directionSelect.options.length-1);
@@ -926,7 +1057,6 @@ export function mountLegacyApp(host) {
         : 'Расчёт описывает исторический погодный сценарий Элисты, а не прогноз на сегодня. Фактическое ослабление ветра требует проверки на участке. ГИС-слои не подтверждают права на землю; SoilGrids около 250 м не заменяет анализ почвы.';
       renderOptions(data.options);
       renderOptionSelection();
-      renderProfile(data.design.height);
       $('parcel-area').textContent = `${formatNumber(data.area_ha, 2)} га`;
       renderOverlay();
       $('map-foot-status').textContent = `Расчёт готов · площадь ${data.area_ha.toFixed(data.area_ha < 10 ? 2 : 1)} га`;
@@ -941,9 +1071,6 @@ export function mountLegacyApp(host) {
         $('map-loading').hidden = true;
       }
     }
-  }
-  function escapeHtml(value) {
-    return String(value).replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
   }
   function showDialog(title, html) {
     $('dialog-title').textContent = title;
@@ -960,7 +1087,7 @@ export function mountLegacyApp(host) {
     }];
     option.lines.forEach((line, index) => features.push({
       type: 'Feature',
-      properties: { type: state.placementMode === 'drawn' ? 'user_drawn_forest_belt' : 'recommended_forest_belt', location: state.placementMode === 'drawn' ? 'user_defined' : 'outside_field_boundary', option: option.strips, segment: index + 1, setback_m: option.offsets_m?.[index] ?? state.result.setback_m, species: state.result.design.species, species_name: state.result.design.species_name, height_m: state.result.design.height, porosity: state.result.design.porosity, scenario_note: state.result.design.note, model_index: option.risk, gis_assessment: option.gis_lines?.[index] || null },
+      properties: { type: state.placementMode === 'drawn' ? 'user_drawn_forest_belt' : 'recommended_forest_belt', location: state.placementMode === 'drawn' ? 'user_defined' : 'outside_field_boundary', option: option.strips, segment: index + 1, belt_number: (option.belt_ids?.[index] ?? index) + 1, setback_m: option.offsets_m?.[index] ?? state.result.setback_m, species: state.result.design.species, species_name: state.result.design.species_name, height_m: state.result.design.height, porosity: state.result.design.porosity, scenario_note: state.result.design.note, model_index: option.risk, gis_assessment: option.gis_lines?.[index] || null },
       geometry: { type: 'LineString', coordinates: line },
     }));
     const blob = new Blob([JSON.stringify({ type: 'FeatureCollection', name: 'forest_belt_plan', features }, null, 2)], { type: 'application/geo+json' });
@@ -970,59 +1097,25 @@ export function mountLegacyApp(host) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }
-  function downloadReport() {
-    if (!state.result || !state.options.length) return;
-    const result = state.result;
+  function openReport(preview) {
+    if (!state.result || !state.parcel || !state.options.length) return;
     const option = state.options[state.activeOption];
-    const scenario = result.scenario;
-    const drawn = result.selection_mode === 'drawn';
-    const orientation = result.orientation;
-    const selectedSectors = [...new Set((option.belt_sectors || []).flat())].join(', ');
-    const placementReason = `${orientation.placement_reason}${!drawn && selectedSectors ? ` Для этого варианта выбраны стороны, обращённые к ветрам из секторов: ${selectedSectors}.` : ''}`;
-    const monthNames = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
-    const weatherRows = [
-      ['Ветер', `${DIR_NAMES[Math.round(scenario.wind_from / 45) % 8]} → ${DIR_NAMES[Math.round((scenario.wind_from + 180) / 45) % 8]}, ${formatNumber(scenario.wind_speed)} м/с; порывы ${formatNumber(scenario.wind_gust)} м/с`],
-      ['Температура и влажность', `${formatNumber(scenario.temperature_c)} °C; ${formatNumber(scenario.humidity, 0)}%`],
-      ['Видимость и месяц', `${formatNumber(scenario.visibility)} км; ${monthNames[Number(scenario.month) - 1] || scenario.month}`],
-      ['Источник сценария', `${scenario.event_count || 82} срока с пыльной бурей, ${scenario.period || '2010–2024'}, станция Элиста (ВМО 34861)`],
-      ['Настройка скорости', scenario.wind_overridden ? 'Скорость и порывы заданы пользователем; остальные параметры — архивные.' : 'Медианные скорость и порывы архивного сценария.'],
-      ['Направления ветра в архиве', (result.direction_counts || []).map((item) => `${item.sector_name}: ${item.count}`).join('; ') || 'заданный сценарий'],
-    ];
-    weatherRows.push(['Насаждение (сценарий)', `${result.design.species_name}; H = ${result.design.height} м; p = ${result.design.porosity}`], ['Условия выбора породы', result.design.note], ['Средний ветер по полю и направлениям', `${formatNumber(scenario.wind_speed)} → ${formatNumber(scenario.wind_speed * option.mean_wind_ratio, 2)} м/с`]);
-    const view = option.wind_field.scenarios[state.windDirection];
-    weatherRows.push(['Выбранный сектор на карте', view.sector_name],
-      ['Средняя скорость по полю: без / с полосами', `${formatNumber(view.speed_ms,2)} / ${formatNumber(view.speed_ms*view.field_mean_ratio,2)} м/с`],
-      ['Среднее ослабление ветра', `${formatNumber((1-view.field_mean_ratio)*100,1)}%`],
-      ['Площадь с ослаблением ≥10%', `${formatNumber(result.area_ha*view.sheltered_share_10pct,1)} га (${formatNumber(view.sheltered_share_10pct*100,1)}% поля)`]);
-    const rows = weatherRows.map(([label, value]) => `<tr><th>${escapeHtml(label)}</th><td>${escapeHtml(value)}</td></tr>`).join('');
-    const gis = option.gis_assessment || {};
-    const gisSoilNames = { clay_pct_0_5cm: 'Глина, 0–5 см', sand_pct_0_5cm: 'Песок, 0–5 см', ph_h2o_0_5cm: 'pH, 0–5 см', organic_carbon_g_kg_0_5cm: 'Органический углерод, 0–5 см', clay_pct_15_30cm: 'Глина, 15–30 см', sand_pct_15_30cm: 'Песок, 15–30 см', ph_h2o_15_30cm: 'pH, 15–30 см', organic_carbon_g_kg_15_30cm: 'Органический углерод, 15–30 см' };
-    const gisSoil = Object.entries(gis.soil || {}).map(([key, value]) => `${gisSoilNames[key] || key}: ${formatNumber(value)}${key.startsWith('clay_') || key.startsWith('sand_') ? '%' : key.startsWith('organic_') ? ' г/кг' : ''}`).join('; ') || 'Нет покрывающих точек SoilGrids.';
-    const gisCover = Object.entries(gis.landcover_shares_pct || {}).map(([name, share]) => `${name}: ${formatNumber(share)}%`).join('; ') || 'Покров не определён.';
-    const gisRows = gis.available ? [
-      ['Слои', (gis.layers_used || []).join(', ') || '—'],
-      ['Рельеф по DEM', gis.mean_slope_deg == null ? 'Нет оценки уклона.' : `Средний уклон ${formatNumber(gis.mean_slope_deg)}°, максимум ${formatNumber(gis.max_slope_deg)}°; ориентировочное направление вниз по склону ${gis.downslope_azimuth_deg == null ? 'не определено' : `${Math.round(gis.downslope_azimuth_deg)}°`}.`],
-      ['Земной покров', `${gisCover}${gis.hard_conflict_pct == null ? '' : `; застройка и постоянная вода вместе ${formatNumber(gis.hard_conflict_pct)}%`}`],
-      ['Почвенный обзор SoilGrids (~250 м)', gisSoil],
-      ['Конфликтные линии', `${gis.blocked_belts || 0}; конфликт — любое попадание проверенных точек на застройку или постоянную воду.`],
-    ] : [['Статус ГИС', gis.reason || 'Открытые слои не покрыли предложенные линии.']];
-    const gisHtml = `<h2>Предварительная проверка места по ГИС-слоям</h2><table>${gisRows.map(([label, value]) => `<tr><th>${escapeHtml(label)}</th><td>${escapeHtml(value)}</td></tr>`).join('')}</table><p class="muted">Уклон рассчитывается и приводится здесь для оценки, но пока не меняет рекомендованное размещение. Земной покров отдельно учитывается при исключении линий, где найден пиксель застройки или воды. Класс пашни показывает сельскохозяйственный покров, а не владельца участка. Кадастровые границы, дорожные полосы и зоны аэропортов не загружены: эту схему нельзя считать разрешённой к посадке без местной проверки. SoilGrids не заменяет почвенный анализ. Направление вниз по склону приближённо оценено по региональному DEM, без полноценного гидрологического моделирования.</p>`;
-    const offsets = (option.offsets_m || []).map(formatLength).join(', ');
-    const comparisonRows = result.options.map((item) => {
-      const sector = item.wind_field.scenarios[state.windDirection];
-      return `<tr><td>${stripLabel(item.strips)}${item.recommended ? ' · рекомендуется' : ''}</td><td>${formatNumber(sector.speed_ms*sector.field_mean_ratio,2)} м/с</td><td>${formatNumber((1-sector.field_mean_ratio)*100,1)}%</td><td>${formatLength(item.length_m)}</td><td>${formatNumber(result.area_ha*sector.sheltered_share_10pct,1)} га (${formatNumber(sector.sheltered_share_10pct*100,1)}%)</td></tr>`;
-    }).join('');
-    const report = `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Зеленый щит · расчёт лесополос</title><style>body{font:16px/1.55 Arial,sans-serif;max-width:820px;margin:40px auto;padding:0 22px;color:#28372d}h1,h2{line-height:1.2}h1{font-size:28px}h2{font-size:19px;margin-top:30px}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px;border-bottom:1px solid #dfe6dc;vertical-align:top}th{width:32%;color:#536653}.callout{padding:14px 16px;background:#f1f6ed;border:1px solid #dce9d7;border-radius:9px}.muted{color:#68776b;font-size:13px}@media print{body{margin:15mm auto;padding:0}}</style><h1>Расчёт размещения защитной лесополосы</h1><p class="muted">Пилотная область: Элиста, Республика Калмыкия · сформировано ${escapeHtml(new Date().toLocaleString('ru-RU'))}</p><h2>Участок и погодный сценарий</h2><table><tr><th>Площадь поля</th><td>${formatNumber(result.area_ha)} га</td></tr>${rows}</table><h2>${drawn ? "Нарисованные лесополосы" : "Предварительное размещение"}</h2><div class="callout"><strong>${escapeHtml(placementReason)}</strong><br>${drawn ? "Геометрия задана пользователем; автоматический отступ не применяется." : `Отступ от внешней границы: ${offsets || '—'}; азимут одной из полос: ${Math.round(option.axis_azimuth_deg)}°.`}</div><p>Выбран вариант с ${stripLabel(option.strips)}. Длина посадки: ${formatNumber(option.length_m)} м. Для ветра из ${escapeHtml(view.sector_name)} площадь с ослаблением ≥10%: ${formatNumber(result.area_ha*view.sheltered_share_10pct,1)} га. Порог обозначает зону ослабления, а не безопасность от эрозии. Расчётная дальность аэродинамической тени — до 20 высот насаждения.</p><p>${escapeHtml(result.selection_reason)}</p>${gisHtml}<h2>Сравнение вариантов: ветер из ${escapeHtml(view.sector_name)}</h2><table><tr><th>Вариант</th><th>Средняя скорость после</th><th>Ослабление ветра</th><th>Длина посадки</th><th>Площадь с ослаблением ≥10%</th></tr>${comparisonRows}</table><details><summary>Технические подробности: балл погодной модели</summary><p>Выбранный сектор: ${formatNumber(view.baseline_risk*100,1)} → ${formatNumber(view.risk*100,1)} из 100. По всей розе ветров: ${formatNumber(result.baseline_risk*100,1)} → ${formatNumber(option.risk*100,1)} из 100.</p><p>Это выход классификатора Random Forest, не вероятность бури, не эффективность лесополос и не предотвращённый ущерб. Порогов «хорошо/плохо» нет. Балл не определяет автоподбор.</p></details><p class="muted">Сценарий основан на исторических данных и не является оперативным прогнозом. Модель обучена на погодных наблюдениях одной станции; аэродинамический профиль лесополос требует полевой калибровки. Уклон и почвенные оценки показываются справочно и пока не меняют рекомендованное размещение; карта земного покрова отдельно помогает выявить линии через застройку или постоянную воду. Грунтовые воды и права на землю здесь не проверяются. SoilGrids (около 250 м) не заменяет анализ почвы на участке. Суховеи отдельно не моделируются из-за отсутствия разметки.</p><p class="muted">Источники метеоданных: meteo.ru и RP5, станция Элиста, ВМО 34861. Пыльные бури размечены по кодам 30–35. Справочная методика посадки: Д. К. Сучков, 2019, DOI <a href="https://doi.org/10.34736/FNC.2019.106.3.002">10.34736/FNC.2019.106.3.002</a>.</p></html>`;
-    const blob = new Blob([report], { type: 'text/html;charset=utf-8' });
+    const html = clientReport(state.result, option, state.parcel, state.windDirection);
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
-    link.download = 'otchet-lesopolosa-elista.html';
+    if (preview) {
+      link.target = '_blank';
+      link.rel = 'noopener';
+    } else {
+      link.download = 'otchet-lesopolosa-elista.html';
+    }
     link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
   }
 
   mapEl.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || event.target.closest('button,select,input,.belt-draw-notice,.map-legend')) return;
+    if (!event.isPrimary || state.panStart || event.button !== 0 || event.target.closest('button,select,input,.belt-draw-notice,.map-legend')) return;
     if (state.beltDrawing) { event.preventDefault(); mapEl.setPointerCapture(event.pointerId); state.beltPointer=eventToScreen(event); return; }
     mapEl.setPointerCapture(event.pointerId);
     const screen = eventToScreen(event);
@@ -1062,13 +1155,28 @@ export function mountLegacyApp(host) {
         return;
       }
     }
-    state.panning = true;
-    state.panStart = { x: event.clientX, y: event.clientY, center: lonLatToWorld(state.center.lon, state.center.lat) };
+    state.panStart = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      center: lonLatToWorld(state.center.lon, state.center.lat),
+    };
+    windOverlay.inspect(null, null);
     mapEl.classList.add('is-panning');
   });
   mapEl.addEventListener('pointermove', (event) => {
+    if (!event.isPrimary) return;
+    const pan = state.panStart;
+    if (pan) {
+      if (event.pointerId === pan.pointerId) {
+        const dx = event.clientX - pan.x;
+        const dy = event.clientY - pan.y;
+        mapScene.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+      }
+      return;
+    }
     if (state.beltDrawing) {const p=eventToScreen(event); state.beltHover=screenToGeo(p.x,p.y); renderCustomOverlay(); return;}
-    if (!state.drawing && !state.panning && !event.target.closest?.('button,select,.map-legend,.map-top-right')) {
+    if (!state.drawing && !event.target.closest?.('button,select,.map-legend,.map-top-right')) {
       const pos = eventToScreen(event); windOverlay.inspect(pos.x,pos.y);
     } else windOverlay.inspect(null,null);
     const screen = eventToScreen(event);
@@ -1100,15 +1208,21 @@ export function mountLegacyApp(host) {
       }
       return;
     }
-    if (state.panning && state.panStart) {
-      const dx = event.clientX - state.panStart.x;
-      const dy = event.clientY - state.panStart.y;
-      const shift = `translate(${dx}px, ${dy}px)`;
-      tileLayer.style.transform = shift;
-      overlay.style.transform = shift;
-    }
   });
   mapEl.addEventListener('pointerup', (event) => {
+    if (!event.isPrimary) return;
+    const pan = state.panStart;
+    if (pan) {
+      if (event.pointerId !== pan.pointerId) return;
+      const dx = event.clientX - pan.x;
+      const dy = event.clientY - pan.y;
+      clearPanPreview();
+      if (Math.hypot(dx, dy) > 1) {
+        state.center = worldToLonLat(pan.center.x - dx, pan.center.y - dy);
+        renderTiles();
+      }
+      return;
+    }
     if (state.beltDrawing) { const p=eventToScreen(event); if (state.beltPointer && Math.hypot(p.x-state.beltPointer.x,p.y-state.beltPointer.y)<8) addBeltPoint(screenToGeo(p.x,p.y)); state.beltPointer=null; return; }
     let closeAfterAdd = false;
     if (state.drawGesture?.type === 'new') {
@@ -1140,36 +1254,24 @@ export function mountLegacyApp(host) {
       updateDrawControls();
       renderOverlay();
     }
-    let movedMap = false;
-    if (state.panning && state.panStart) {
-      const dx = event.clientX - state.panStart.x;
-      const dy = event.clientY - state.panStart.y;
-      movedMap = Math.hypot(dx, dy) > 1;
-      state.center = worldToLonLat(state.panStart.center.x - dx, state.panStart.center.y - dy);
-    }
-    state.panning = false;
-    state.panStart = null;
-    mapEl.classList.remove('is-panning');
-    tileLayer.style.transform = '';
-    overlay.style.transform = '';
-    if (movedMap) renderTiles();
   });
-  mapEl.addEventListener('pointercancel', () => {
+  mapEl.addEventListener('pointercancel', (event) => {
+    if (!event.isPrimary || (state.panStart && state.panStart.pointerId !== event.pointerId)) return;
     state.beltPointer=null;
     state.drawGesture = null;
     state.dragGesture = null;
     state.draggingVertex = false;
-    state.panning = false;
-    state.panStart = null;
-    mapEl.classList.remove('is-panning');
-    tileLayer.style.transform = '';
-    overlay.style.transform = '';
+    clearPanPreview();
     updateDrawControls();
     renderOverlay();
+  });
+  mapEl.addEventListener('lostpointercapture', (event) => {
+    if (state.panStart?.pointerId === event.pointerId) clearPanPreview();
   });
   mapEl.addEventListener('wheel', (event) => {
     if (state.drawing) return;
     event.preventDefault();
+    if (state.panStart) return;
     const oldZoom = state.zoom;
     const newZoom = Math.max(4, Math.min(18, oldZoom + (event.deltaY < 0 ? 1 : -1)));
     if (newZoom === oldZoom) return;
@@ -1291,7 +1393,16 @@ export function mountLegacyApp(host) {
     input.addEventListener('input', markScenarioChanged);
     input.addEventListener('change', markScenarioChanged);
   });
-  $('wind-direction').addEventListener('change', () => { state.windDirection = Number($('wind-direction').value); renderWind(); renderOptions(state.options); });
+  $('wind-direction').addEventListener('change', () => selectWindDirection(Number($('wind-direction').value)));
+  $('profile-belt').addEventListener('change', () => {
+    state.profileBeltId = Number($('profile-belt').value);
+    highlightBelt(state.profileBeltId);
+    renderProfile();
+  });
+  $('comparison-option').addEventListener('change', () => {
+    state.comparisonIndex = Number($('comparison-option').value);
+    renderComparison();
+  });
   for (const [id, without] of [['wind-with', false], ['wind-without', true]]) {
     $(id).addEventListener('click', () => {
       state.showWithout = without;
@@ -1306,7 +1417,8 @@ export function mountLegacyApp(host) {
     $('wind-pause').setAttribute('aria-pressed', String(windOverlay.paused));
   });
   $('export-button').addEventListener('click', exportResult);
-  $('report-button').addEventListener('click', downloadReport);
+  $('report-button').addEventListener('click', () => openReport(false));
+  $('report-preview-button').addEventListener('click', () => openReport(true));
   $('dismiss-toast').addEventListener('click', () => { $('map-toast').hidden = true; });
   $('zoom-in').addEventListener('click', () => { state.zoom = Math.min(18, state.zoom + 1); renderTiles(); });
   $('zoom-out').addEventListener('click', () => { state.zoom = Math.max(4, state.zoom - 1); renderTiles(); });

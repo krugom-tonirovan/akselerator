@@ -268,6 +268,54 @@ def trim_external_segment(start, end, polygon, min_length_m=35.0):
     return None
 
 
+def join_adjacent_belts(candidates, planning_polygon, parcel, min_length_m):
+    """Meet at the intersection of adjacent offsets when both new legs fit."""
+    by_edge = {belt["edge_index"]: dict(belt) for belt in candidates}
+    edge_count = len(planning_polygon) - 1
+    for edge, first in by_edge.items():
+        second = by_edge.get((edge + 1) % edge_count)
+        if second is None:
+            continue
+        nx, ny = first["outward"]
+        mx, my = second["outward"]
+        scale = 1 + nx * mx + ny * my
+        # Limit the tip to three setbacks from the vertex at sharp turns.
+        if scale < 2 / 9:
+            continue
+        vertex = planning_polygon[edge + 1]
+        offset = first["offset_m"] / scale
+        joint = (vertex[0] + offset * (nx + mx), vertex[1] + offset * (ny + my))
+        legs = ((first, first["a"], joint), (second, joint, second["b"]))
+        if not all(
+            (end[0] - start[0]) * belt["axis_vector"][0] + (end[1] - start[1]) * belt["axis_vector"][1] >= min_length_m
+            and line_is_outside_polygon(start, end, parcel, min_clearance_m=5.0)
+            for belt, start, end in legs
+        ):
+            continue
+        for belt, start, end in legs:
+            belt.update(a=start, b=end, length_m=math.dist(start, end))
+    return [by_edge[belt["edge_index"]] for belt in candidates]
+
+
+def assess_candidate_lines(lines):
+    try:
+        return assess_belts(lines)
+    except Exception as exc:
+        return [{
+            "available": False,
+            "reason": f"ГИС-слои не удалось прочитать: {exc}",
+            "blocked": False,
+            "hard_conflict_pct": None,
+            "landcover_shares_pct": {},
+            "soil": {},
+            "warnings": ["ГИС-слои не удалось прочитать; размещение сравнивается только по погодной модели."],
+        } for _ in lines]
+
+
+def has_mapped_conflict(assessment):
+    return bool(assessment.get("landcover_samples") and assessment.get("blocked"))
+
+
 def simulate(payload: dict[str, Any]) -> dict[str, Any]:
     model = load_model()
     reference_scenario = model.get("reference_scenario")
@@ -411,6 +459,7 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
                     "offset_m": setback_m,
                     "axis_name": "field_edge",
                     "axis_vector": tangent,
+                    "outward": outward,
                     "axis_azimuth_deg": math.degrees(math.atan2(tangent[0], tangent[1])) % 180,
                     "wind_alignment": alignment,
                     "edge_index": edge_index,
@@ -460,30 +509,31 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
                 "source_sectors":[{"wind_from":w["wind_from"],"sector_name":w["sector_name"],"event_count":w["event_count"]} for w in wind_scenarios]})
     if not candidates and not custom_mode:
         raise ValueError("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u043e\u0441\u0442\u0440\u043e\u0438\u0442\u044c \u043b\u0435\u0441\u043e\u043f\u043e\u043b\u043e\u0441\u0443 \u043f\u043e \u0440\u0435\u0430\u043b\u044c\u043d\u043e\u0439 \u0433\u0440\u0430\u043d\u0438\u0446\u0435 \u0443\u0447\u0430\u0441\u0442\u043a\u0430 \u0434\u043b\u044f \u044d\u0442\u0438\u0445 \u043d\u0430\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0439 \u0432\u0435\u0442\u0440\u0430. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u043a\u043e\u043d\u0442\u0443\u0440 \u0438 \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0441\u043d\u043e\u0432\u0430.")
-    candidate_lines = [
-        [geographic_xy(*belt["a"], lon0, lat0), geographic_xy(*belt["b"], lon0, lat0)]
-        for belt in candidates
-    ]
-    try:
-        candidate_gis = assess_belts(candidate_lines)
-    except Exception as exc:
-        candidate_gis = [{
-            "available": False,
-            "reason": f"ГИС-слои не удалось прочитать: {exc}",
-            "blocked": False,
-            "hard_conflict_pct": None,
-            "landcover_shares_pct": {},
-            "soil": {},
-            "warnings": ["ГИС-слои не удалось прочитать; размещение сравнивается только по погодной модели."],
-        } for _ in candidates]
+    def belt_line(belt):
+        return [geographic_xy(*belt["a"], lon0, lat0), geographic_xy(*belt["b"], lon0, lat0)]
+
+    unjoined_candidates = candidates
+    if not custom_mode:
+        candidates = join_adjacent_belts(candidates, planning_polygon, polygon, min_edge_length_m)
+    candidate_lines = [belt_line(belt) for belt in candidates]
+    candidate_gis = assess_candidate_lines(candidate_lines)
+    if not custom_mode:
+        # Keep the original usable edge when only the extended corner is blocked.
+        retry = [i for i, assessment in enumerate(candidate_gis)
+                 if has_mapped_conflict(assessment) and candidates[i] != unjoined_candidates[i]]
+        if retry:
+            original_lines = [belt_line(unjoined_candidates[i]) for i in retry]
+            for index, line, assessment in zip(retry, original_lines, assess_candidate_lines(original_lines)):
+                if not has_mapped_conflict(assessment):
+                    candidates[index] = unjoined_candidates[index]
+                    candidate_lines[index] = line
+                    candidate_gis[index] = assessment
 
     # Cropland is a cover class, not a planting prohibition or ownership boundary.
     # Only mapped buildings and permanent water exclude a candidate here.
     usable_indices = [
         index for index, assessment in enumerate(candidate_gis)
-        if custom_mode or not (
-            assessment.get("landcover_samples") and assessment.get("blocked")
-        )
+        if custom_mode or not has_mapped_conflict(assessment)
     ]
     excluded_sides = [{
         "side": belt["edge_index"] + 1,
@@ -688,7 +738,7 @@ def simulate(payload: dict[str, Any]) -> dict[str, Any]:
             belt = candidates[candidate_index]
             ax, ay = belt["a"]
             bx, by = belt["b"]
-            line_coordinates.append([geographic_xy(ax, ay, lon0, lat0), geographic_xy(bx, by, lon0, lat0)])
+            line_coordinates.append(candidate_lines[candidate_index])
             dominant_sector = max(belt["source_sectors"], key=lambda item: item["event_count"])
             wind_to_deg = (dominant_sector["wind_from"] + 180) % 360
             wind_to = math.radians(wind_to_deg)
